@@ -436,12 +436,12 @@ func (t *goTranspiler) Pump(offset int, tok token.Token, lit string) error {
 				return err
 			}
 
-			// NOTE(ben): Then switch to whatever other state (it really must be a
-			// tag)
-			switch tok {
-			case TagStart:
-				t.state = 
-			}
+			// // NOTE(ben): Then switch to whatever other state (it really must be a
+			// // tag)
+			// switch tok {
+			// case TagStart:
+			// 	t.state =
+			// }
 		}
 	}
 	return nil
