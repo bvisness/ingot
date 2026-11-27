@@ -1,4 +1,4 @@
-package ingot
+package ingot2go
 
 import (
 	"bytes"
@@ -9,7 +9,7 @@ func TestIngot2Go(t *testing.T) {
 	t.Run("simple", func(t *testing.T) {
 		var out bytes.Buffer
 		ParseFile("test.ingot", []byte(`package template
-	
+
 func Foo(name string, class string) {
 	return <div class={{ "foo " + <foo/> }}>
 		<p><b>Hello</b>, {{ name }}! I have 182448574729837438928374873837482384 apples. 1e :)</p>
@@ -21,7 +21,7 @@ func Foo(name string, class string) {
 	t.Run("loop", func(t *testing.T) {
 		var out bytes.Buffer
 		ParseFile("test.ingot", []byte(`package template
-	
+
 func Foo(names []string) {
 	return <div>
 		Hello
