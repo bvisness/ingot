@@ -112,6 +112,10 @@ type ingotToken struct {
 	Lit string
 }
 
+func (t *ingotToken) String() string {
+	return fmt.Sprintf("%s(%v)", t.Kind.String(), t.Pos)
+}
+
 func (t ingotToken) Valid() bool {
 	return t.Kind != token.ILLEGAL
 }
@@ -479,7 +483,6 @@ func (p *Parser) next() ingotToken {
 }
 
 func (p *Parser) peek() ingotToken {
-	utils.Assert(p.peeked == nil)
 	tok := p.l.Lex()
 	p.peeked = &tok
 	return tok
@@ -487,9 +490,9 @@ func (p *Parser) peek() ingotToken {
 
 // Parses an "Ingot list", which is just a sequence of Go code and Ingot tags, up until the
 // provided delimiter. Does not consume the delimiter.
-func (p *Parser) parseIngotList(delimiter token.Token) (ASTNode, bool) {
+func (p *Parser) parseIngotList(delimiter token.Token) (*ASTNode, bool) {
 	// Runs of Go tokens with Ingot tags here and there
-	list := ASTNode{Kind: ASTList}
+	list := &ASTNode{Kind: ASTList}
 	overallStart, overallEnd := p.l.cur, p.l.cur
 	goStart := p.l.cur
 	for {
@@ -505,7 +508,7 @@ func (p *Parser) parseIngotList(delimiter token.Token) (ASTNode, bool) {
 			p.next()
 		} else {
 			if overallEnd-goStart > 0 {
-				list.Children = append(list.Children, ASTNode{
+				list.Children = append(list.Children, &ASTNode{
 					Kind:   ASTGoSource,
 					Offset: goStart,
 					Length: overallEnd - goStart,
@@ -520,7 +523,7 @@ func (p *Parser) parseIngotList(delimiter token.Token) (ASTNode, bool) {
 		}
 	}
 	if overallEnd-goStart > 0 {
-		list.Children = append(list.Children, ASTNode{
+		list.Children = append(list.Children, &ASTNode{
 			Kind:   ASTGoSource,
 			Offset: goStart,
 			Length: overallEnd - goStart,
@@ -531,8 +534,8 @@ func (p *Parser) parseIngotList(delimiter token.Token) (ASTNode, bool) {
 	return list, true
 }
 
-func (p *Parser) parseTag() (ASTNode, bool) {
-	t := ASTNode{Kind: ASTTag}
+func (p *Parser) parseTag() (*ASTNode, bool) {
+	t := &ASTNode{Kind: ASTTag}
 
 	// Parse tag start
 	if tok, ok := p.expect(TagStart); ok {
@@ -566,7 +569,7 @@ func (p *Parser) parseTag() (ASTNode, bool) {
 	tagEnd := p.next()
 	switch tagEnd.Kind {
 	case TagEndUnclosed:
-		if tagContents, ok := p.parseTagContents(&t); ok {
+		if tagContents, ok := p.parseTagContents(t); ok {
 			t.Children = tagContents
 		} else {
 			return t, false // NOTE(ben): parseTagContents already emitted errors
@@ -599,22 +602,21 @@ func (p *Parser) parseAttribute() (Attribute, bool) {
 	}
 
 	// expr (either string or Go expression)
-	exprStart := p.next()
+	exprStart := p.peek()
 	switch exprStart.Kind {
 	case token.STRING:
-		att.Value = ASTNode{
+		p.next()
+		att.Value = &ASTNode{
 			Kind:   ASTGoSource,
 			Offset: exprStart.Offset,
 			Length: len(exprStart.Lit),
 		}
 	case GoExprStart:
-		if expr, ok := p.parseIngotList(GoExprEnd); ok {
+		if expr, ok := p.parseGoExpression( /*allowControlFlow=*/ false); ok {
 			att.Value = expr
 		} else {
-			return p.err(att, exprStart.Pos, "expected Go expression")
+			return att, false
 		}
-		_, ok := p.expect(GoExprEnd)
-		utils.Assert(ok)
 	default:
 		return p.err(att, exprStart.Pos, "expected attribute value")
 	}
@@ -622,31 +624,32 @@ func (p *Parser) parseAttribute() (Attribute, bool) {
 	return att, true
 }
 
-func (p *Parser) parseTagContents(opening *ASTNode) ([]ASTNode, bool) {
-	utils.Assert(opening.Kind == ASTTag)
-	utils.Assert(opening.TagName != "")
-
-	var res []ASTNode
+func (p *Parser) parseTagContents(opening *ASTNode) ([]*ASTNode, bool) {
+	var res []*ASTNode
 contents:
 	for {
 		tok := p.peek()
 		switch tok.Kind {
 		case Text:
 			p.next()
-			res = append(res, ASTNode{
+			res = append(res, &ASTNode{
 				Kind:   ASTText,
 				Offset: tok.Offset,
 				Length: tok.EndOffset() - tok.Offset,
 			})
 		case GoExprStart:
-			p.next()
-			if expr, ok := p.parseIngotList(GoExprEnd); ok {
-				res = append(res, expr)
-			} else {
+			expr, ok := p.parseGoExpression( /*allowControlFlow=*/ true)
+			if !ok {
 				return res, false
 			}
-			_, ok := p.expect(GoExprEnd)
-			utils.Assert(ok)
+			if expr.Kind == ASTEnd {
+				if opening.Kind != ASTFor && opening.Kind != ASTIf {
+					return p.err(res, tok.Pos, "unexpected {{ end }}")
+				}
+				break contents
+			} else {
+				res = append(res, expr)
+			}
 		case TagStart:
 			if tag, ok := p.parseTag(); ok {
 				res = append(res, tag)
@@ -656,6 +659,9 @@ contents:
 		case ClosingTagStart:
 			p.next()
 			// TODO(ben): Fragments
+			if opening.Kind != ASTTag {
+				return p.err(res, tok.Pos, "expected \"{{ end }}\", not a closing tag")
+			}
 			if name, ok := p.expect(token.IDENT); ok {
 				if name.Lit != opening.TagName {
 					// TODO(ben): Swanky add-on error info showing the opening tag
@@ -674,6 +680,71 @@ contents:
 		}
 	}
 	return res, true
+}
+
+func (p *Parser) parseGoExpression(allowControlFlow bool) (*ASTNode, bool) {
+	n := &ASTNode{Kind: ASTList}
+	if start, ok := p.expect(GoExprStart); ok {
+		n.Offset = start.Offset
+	} else {
+		return p.err(n, start.Pos, "expected '{{' to start Go expression")
+	}
+
+	// NOTE(ben): Parse first token, telling us if it's control flow.
+	firstTok := p.peek()
+	isControlFlow := firstTok.Kind == token.FOR || firstTok.Kind == token.IF ||
+		(firstTok.Kind == token.IDENT && firstTok.Lit == "end")
+	if isControlFlow {
+		if !allowControlFlow {
+			return p.err(n, firstTok.Pos, "control flow expressions are not allowed here")
+		}
+		switch firstTok.Lit {
+		case "for":
+			n.Kind = ASTFor
+		case "if":
+			n.Kind = ASTIf
+		case "end":
+			n.Kind = ASTEnd
+		default:
+			panic("exhaustive")
+		}
+
+		// NOTE(ben): For control flow, consume the initial token so the expr we
+		// parse is only the condition.
+		p.next()
+	}
+
+	// NOTE(ben): Early-out for {{ end }} without parsing an expression
+	if n.Kind == ASTEnd {
+		if end, ok := p.expect(GoExprEnd); ok {
+			n.Length = end.EndOffset() - n.Offset
+			return n, true
+		} else {
+			return p.err(n, end.Pos, "expected '}}' to close \"{{ end }}\"")
+		}
+	}
+
+	expr, ok := p.parseIngotList(GoExprEnd)
+	if !ok {
+		return expr, false
+	}
+	_, ok = p.expect(GoExprEnd)
+	utils.Assert(ok)
+
+	if isControlFlow {
+		n.Condition = expr
+
+		// NOTE(ben): Parse the control flow expression's body
+		if contents, ok := p.parseTagContents(n); ok {
+			n.Children = contents
+		} else {
+			return n, false
+		}
+	} else {
+		n.Children = expr.Children
+	}
+
+	return n, true
 }
 
 func tokenIsGo(tok token.Token) bool {

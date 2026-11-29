@@ -10,6 +10,9 @@ const (
 	ASTGoSource             // Go source code, emit as-is.
 	ASTTag                  // Ingot tag, to be transpiled.
 	ASTText                 // Ingot text contents.
+	ASTFor                  // Ingot for loop.
+	ASTIf                   // Ingot if statement.
+	ASTEnd                  // Ingot end statement, only used while constructing the AST.
 )
 
 func (k ASTNodeKind) String() string {
@@ -24,6 +27,12 @@ func (k ASTNodeKind) String() string {
 		return "Tag"
 	case ASTText:
 		return "Text"
+	case ASTFor:
+		return "For"
+	case ASTIf:
+		return "If"
+	case ASTEnd:
+		return "End"
 	default:
 		return "?UNKNOWN?"
 	}
@@ -33,15 +42,17 @@ type ASTNode struct {
 	Kind           ASTNodeKind
 	Offset, Length int
 
-	Children []ASTNode
+	Children []*ASTNode
 
 	TagName       string
 	TagAttributes []Attribute
+
+	Condition *ASTNode // For `if` and `for`
 }
 
 type Attribute struct {
 	Name  string
-	Value ASTNode
+	Value *ASTNode
 }
 
 func (n *ASTNode) Dump() string {
