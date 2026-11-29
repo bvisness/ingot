@@ -44,7 +44,7 @@ func ParseFile(filename string, src []byte, out io.Writer) {
 const ingotTokenStart = 1000
 
 const (
-	TagContents token.Token = iota + ingotTokenStart
+	Text token.Token = iota + ingotTokenStart
 
 	TagStart        // < (note that this is a distinct token from [token.LSS])
 	ClosingTagStart // </
@@ -193,7 +193,7 @@ func (l *Lexer) Lex() ingotToken {
 		}
 
 		if start < l.cur {
-			return l.newToken(l.posAt(start), TagContents, string(l.src[start:l.cur]))
+			return l.newToken(l.posAt(start), Text, string(l.src[start:l.cur]))
 		} else if l.remaining() == 0 {
 			return l.eof()
 		} else {
@@ -540,6 +540,9 @@ func (p *Parser) parseTag() (ASTNode, bool) {
 	} else {
 		return p.err(t, tok.Pos, "expected '<' to open tag")
 	}
+
+	// Parse tag name
+	// TODO(ben): Fragments
 	if name, ok := p.expect(token.IDENT); ok {
 		t.TagName = name.Lit
 	} else {
@@ -563,7 +566,7 @@ func (p *Parser) parseTag() (ASTNode, bool) {
 	tagEnd := p.next()
 	switch tagEnd.Kind {
 	case TagEndUnclosed:
-		if tagContents, ok := p.parseTagContents(); ok {
+		if tagContents, ok := p.parseTagContents(&t); ok {
 			t.Children = tagContents
 		} else {
 			return t, false // NOTE(ben): parseTagContents already emitted errors
@@ -619,9 +622,58 @@ func (p *Parser) parseAttribute() (Attribute, bool) {
 	return att, true
 }
 
-func (p *Parser) parseTagContents() ([]ASTNode, bool) {
+func (p *Parser) parseTagContents(opening *ASTNode) ([]ASTNode, bool) {
+	utils.Assert(opening.Kind == ASTTag)
+	utils.Assert(opening.TagName != "")
+
 	var res []ASTNode
-	return p.err(res, 0, "not implemented")
+contents:
+	for {
+		tok := p.peek()
+		switch tok.Kind {
+		case Text:
+			p.next()
+			res = append(res, ASTNode{
+				Kind:   ASTText,
+				Offset: tok.Offset,
+				Length: tok.EndOffset() - tok.Offset,
+			})
+		case GoExprStart:
+			p.next()
+			if expr, ok := p.parseIngotList(GoExprEnd); ok {
+				res = append(res, expr)
+			} else {
+				return res, false
+			}
+			_, ok := p.expect(GoExprEnd)
+			utils.Assert(ok)
+		case TagStart:
+			if tag, ok := p.parseTag(); ok {
+				res = append(res, tag)
+			} else {
+				return res, false
+			}
+		case ClosingTagStart:
+			p.next()
+			// TODO(ben): Fragments
+			if name, ok := p.expect(token.IDENT); ok {
+				if name.Lit != opening.TagName {
+					// TODO(ben): Swanky add-on error info showing the opening tag
+					// (probably just a "note"-style error appended as well)
+					return p.err(res, name.Pos, "incorrect closing tag name (expected %s)", opening.TagName)
+				}
+			} else {
+				return p.err(res, name.Pos, "expected name for closing tag")
+			}
+			if tok, ok := p.expect(TagEndUnclosed); !ok {
+				return p.err(res, tok.Pos, "expected '>' for closing tag")
+			}
+			break contents
+		default:
+			return p.err(res, tok.Pos, "unexpected token in tag")
+		}
+	}
+	return res, true
 }
 
 func tokenIsGo(tok token.Token) bool {

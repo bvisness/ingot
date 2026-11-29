@@ -9,6 +9,7 @@ const (
 	ASTList                 // Just multiple nodes, glom their children together. Used for files and Go expressions with Ingot in them.
 	ASTGoSource             // Go source code, emit as-is.
 	ASTTag                  // Ingot tag, to be transpiled.
+	ASTText                 // Ingot text contents.
 )
 
 func (k ASTNodeKind) String() string {
@@ -21,6 +22,8 @@ func (k ASTNodeKind) String() string {
 		return "GoSource"
 	case ASTTag:
 		return "Tag"
+	case ASTText:
+		return "Text"
 	default:
 		return "?UNKNOWN?"
 	}
