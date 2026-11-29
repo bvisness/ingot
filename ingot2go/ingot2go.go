@@ -12,7 +12,7 @@ import (
 )
 
 func ParseFile(filename string, src []byte, out io.Writer) {
-	var l ingotLexer
+	var l Lexer
 
 	// NOTE(ben): It's very stupid, but we have to give the lexer its own copy of
 	// the source because it will actually overwrite the source with whitespace
@@ -24,27 +24,18 @@ func ParseFile(filename string, src []byte, out io.Writer) {
 
 	l.goScanner.Init(l.file, src, l.scanErrorHandler, scanner.ScanComments)
 
-	p := ingotParser{
-		l: &l,
-	}
-	parsed, ok := p.parseGoFile()
+	p := NewParser(&l)
+	parsed, ok := p.parseIngotList(token.EOF)
 	fmt.Printf("%#v\n", parsed)
+	fmt.Printf("%s\n", parsed.Dump())
 	if !ok {
 		// TODO(ben): Better error handling (but I don't yet know what I want this
 		// function's own API to be)
+		for _, err := range p.errors {
+			fmt.Printf("ERROR: %s\n", err.String())
+		}
 		panic("failed to parse")
 	}
-
-	// for {
-	// 	tok := l.Lex()
-	// 	if tok.Type == token.EOF {
-	// 		break
-	// 	}
-	// 	fmt.Printf("%s\t%s\t%q\n", l.fset.Position(tok.Pos), tok.Type, tok.Lit)
-	// 	if !tok.Valid() {
-	// 		break
-	// 	}
-	// }
 }
 
 // ============================================================================
@@ -55,12 +46,11 @@ const ingotTokenStart = 1000
 const (
 	TagContents token.Token = iota + ingotTokenStart
 
-	TagStart        // <
+	TagStart        // < (note that this is a distinct token from [token.LSS])
 	ClosingTagStart // </
-	TagEndUnclosed  // >
+	TagEndUnclosed  // > (note that this is a distinct token from [token.GTR])
 	TagEndClosed    // />
 
-	Ident       // e.g. div, my-element, FooBar123
 	Eq          // =
 	String      // "foo"
 	GoExprStart // {{
@@ -84,7 +74,7 @@ var operators = []operator{
 	// specially by the Go scanner, not by the Ingot lexer.
 }
 
-type ingotLexer struct {
+type Lexer struct {
 	src  []byte
 	fset *token.FileSet
 	file *token.File
@@ -94,7 +84,7 @@ type ingotLexer struct {
 
 	// Position in the file. Kept in sync with the Go scanner since it has its
 	// own cursor. Modifying this is not recommended :)
-	Cur int
+	cur int
 
 	// For Go lexing
 	goScanner  scanner.Scanner
@@ -113,7 +103,7 @@ const (
 
 type ingotToken struct {
 	// The token's kind.
-	Type token.Token
+	Kind token.Token
 	// The token's position as a [token.Pos] (for error messages or whatever).
 	Pos token.Pos
 	// The token's offset in its source file.
@@ -123,46 +113,50 @@ type ingotToken struct {
 }
 
 func (t ingotToken) Valid() bool {
-	return t.Type != token.ILLEGAL
+	return t.Kind != token.ILLEGAL
+}
+
+func (t ingotToken) EndOffset() int {
+	return t.Offset + len(t.Lit)
 }
 
 // NOTE(ben): The final "literal" return value is normalized somewhat to always
 // return the characters recognized as the token, even for normal Go operators.
-func (l *ingotLexer) Lex() ingotToken {
+func (l *Lexer) Lex() ingotToken {
 	switch l.state {
 	case ilStateGo:
 		// NOTE(ben): Lex a Go token
 		pos, tok, _ := l.goScanner.Scan()
 		// NOTE(ben): Sync general cursor with the Go scanner.
-		l.Cur = scannerOffset(&l.goScanner)
+		l.cur = scannerOffset(&l.goScanner)
 
 		if tokenCanPrecedeTag(l.prevGoTok) && tok == token.LSS {
 			// NOTE(ben): Saw '<' in a place where tags can go; switch to Ingot and
 			// re-lex the '<' as a tag start
 			l.pushOuterState()
 			l.state = ilStateTag
-			l.Cur = l.posToOffset(pos)
+			l.cur = l.posToOffset(pos)
 			return l.Lex()
 		}
-		if tok == token.RBRACE && l.remaining() > 0 && l.src[l.Cur] == '}' {
+		if tok == token.RBRACE && l.remaining() > 0 && l.src[l.cur] == '}' {
 			// NOTE(ben): Crude way of detecting '}}', which switches back to Ingot
 			l.state = l.popOuterState()
-			l.Cur = l.posToOffset(pos + 2)
+			l.cur = l.posToOffset(pos + 2)
 			return l.newToken(pos, GoExprEnd, "}}")
 		}
 		l.prevGoTok = tok
-		return l.newToken(pos, tok, string(l.src[l.posToOffset(pos):l.Cur]))
+		return l.newToken(pos, tok, string(l.src[l.posToOffset(pos):l.cur]))
 	case ilStateTag:
 		// NOTE(ben): Advance past whitespace, maybe EOF
-		for l.remaining() > 0 && isspace(l.src[l.Cur]) {
-			l.Cur++
+		for l.remaining() > 0 && isspace(l.src[l.cur]) {
+			l.cur++
 		}
 		if l.remaining() == 0 {
 			return l.eof()
 		}
 
 		if tok := l.lexOperator(); tok.Valid() {
-			switch tok.Type {
+			switch tok.Kind {
 			case TagEndClosed:
 				// NOTE(ben): Tag self-closed; back to previous state
 				l.state = l.popOuterState()
@@ -189,24 +183,24 @@ func (l *ingotLexer) Lex() ingotToken {
 		}
 
 		pos := l.pos()
-		lit := string(l.src[l.Cur])
-		l.Cur++
+		lit := string(l.src[l.cur])
+		l.cur++
 		return l.newToken(pos, token.ILLEGAL, lit)
 	case ilStateTagContents:
-		start := l.Cur
-		for l.remaining() > 0 && l.src[l.Cur] != '<' && !l.peekLit("{{") {
-			l.Cur++
+		start := l.cur
+		for l.remaining() > 0 && l.src[l.cur] != '<' && !l.peekLit("{{") {
+			l.cur++
 		}
 
-		if start < l.Cur {
-			return l.newToken(l.posAt(start), TagContents, string(l.src[start:l.Cur]))
+		if start < l.cur {
+			return l.newToken(l.posAt(start), TagContents, string(l.src[start:l.cur]))
 		} else if l.remaining() == 0 {
 			return l.eof()
 		} else {
 			// NOTE(ben): Some operator
 			tok := l.lexOperator()
 			utils.Assert(tok.Valid())
-			switch tok.Type {
+			switch tok.Kind {
 			case GoExprStart:
 				l.pushOuterState()
 				l.state = ilStateGo
@@ -223,8 +217,8 @@ func (l *ingotLexer) Lex() ingotToken {
 		}
 	case ilStateClosingTag:
 		// NOTE(ben): Advance past whitespace, maybe EOF
-		for l.remaining() > 0 && isspace(l.src[l.Cur]) {
-			l.Cur++
+		for l.remaining() > 0 && isspace(l.src[l.cur]) {
+			l.cur++
 		}
 		if l.remaining() == 0 {
 			return l.eof()
@@ -237,11 +231,11 @@ func (l *ingotLexer) Lex() ingotToken {
 					l.state = l.popOuterState()
 				}
 				pos := l.pos()
-				l.Cur += len(op.lit)
+				l.cur += len(op.lit)
 				if l.state == ilStateGo {
 					// NOTE(ben): Reset Go scanner
 					l.blankOutIngotCodeAndResetScanner()
-					l.src[l.Cur-1] = '_'                  // NOTE(ben): Reset semicolon insertion
+					l.src[l.cur-1] = '_'                  // NOTE(ben): Reset semicolon insertion
 					_, goTok, goLit := l.goScanner.Scan() // NOTE(ben): Consume the underscore
 					l.prevGoTok = token.ILLEGAL
 					utils.Assert(goTok == token.IDENT && goLit == "_")
@@ -250,14 +244,14 @@ func (l *ingotLexer) Lex() ingotToken {
 			}
 		}
 		if tok := l.lexOperator(); tok.Valid() {
-			if tok.Type == TagEndClosed || tok.Type == TagEndUnclosed {
+			if tok.Kind == TagEndClosed || tok.Kind == TagEndUnclosed {
 				// NOTE(ben): Tag closed; back to previous state
 				l.state = l.popOuterState()
 			}
 			if l.state == ilStateGo {
 				// NOTE(ben): Reset Go scanner
 				l.blankOutIngotCodeAndResetScanner()
-				l.src[l.Cur-1] = '_'                  // NOTE(ben): Reset semicolon insertion
+				l.src[l.cur-1] = '_'                  // NOTE(ben): Reset semicolon insertion
 				_, goTok, goLit := l.goScanner.Scan() // NOTE(ben): Consume the underscore
 				utils.Assert(goTok == token.IDENT && goLit == "_")
 			}
@@ -267,53 +261,53 @@ func (l *ingotLexer) Lex() ingotToken {
 			return tok
 		}
 
-		start := l.Cur
-		l.Cur++
+		start := l.cur
+		l.cur++
 		return l.illegal(start)
 	default:
 		panic(fmt.Sprintf("unexpected state %v", l.state))
 	}
 }
 
-func (l *ingotLexer) peekLit(lit string) bool {
+func (l *Lexer) peekLit(lit string) bool {
 	if l.remaining() < len(lit) {
 		return false
 	}
-	return string(l.src[l.Cur:l.Cur+len(lit)]) == lit
+	return string(l.src[l.cur:l.cur+len(lit)]) == lit
 }
 
-func (l *ingotLexer) lexOperator() ingotToken {
-	start := l.Cur
+func (l *Lexer) lexOperator() ingotToken {
+	start := l.cur
 	for _, op := range operators {
 		if l.peekLit(op.lit) {
 			pos := l.pos()
-			l.Cur += len(op.lit)
+			l.cur += len(op.lit)
 			return l.newToken(pos, op.tok, op.lit)
 		}
 	}
 	return l.illegal(start)
 }
 
-func (l *ingotLexer) lexIdent() ingotToken {
+func (l *Lexer) lexIdent() ingotToken {
 	utils.Assert(l.remaining() > 0)
-	start := l.Cur
-	if isalpha(l.src[l.Cur]) {
-		l.Cur++
-		for l.remaining() > 0 && (isalpha(l.src[l.Cur]) || isdigit(l.src[l.Cur])) {
-			l.Cur++
+	start := l.cur
+	if isalpha(l.src[l.cur]) {
+		l.cur++
+		for l.remaining() > 0 && (isalpha(l.src[l.cur]) || isdigit(l.src[l.cur])) {
+			l.cur++
 		}
-		return l.newToken(l.posAt(start), token.IDENT, string(l.src[start:l.Cur]))
+		return l.newToken(l.posAt(start), token.IDENT, string(l.src[start:l.cur]))
 	}
 	return l.illegal(start)
 }
 
-func (l *ingotLexer) lexString() ingotToken {
+func (l *Lexer) lexString() ingotToken {
 	utils.Assert(l.remaining() > 0)
-	start := l.Cur
-	if l.src[l.Cur] == '"' {
-		l.Cur++
+	start := l.cur
+	if l.src[l.cur] == '"' {
+		l.cur++
 		escapeNext := false
-		for ; ; l.Cur++ {
+		for ; ; l.cur++ {
 			if l.remaining() == 0 {
 				return l.illegal(start)
 			}
@@ -322,10 +316,10 @@ func (l *ingotLexer) lexString() ingotToken {
 				continue
 			}
 
-			switch l.src[l.Cur] {
+			switch l.src[l.cur] {
 			case '"':
-				l.Cur++
-				return l.newToken(l.posAt(start), token.STRING, string(l.src[start:l.Cur]))
+				l.cur++
+				return l.newToken(l.posAt(start), token.STRING, string(l.src[start:l.cur]))
 			case '\\':
 				escapeNext = true
 			}
@@ -334,60 +328,60 @@ func (l *ingotLexer) lexString() ingotToken {
 	return l.illegal(start)
 }
 
-func (l *ingotLexer) pushOuterState() {
+func (l *Lexer) pushOuterState() {
 	l.outerStates = append(l.outerStates, l.state)
 }
 
-func (l *ingotLexer) popOuterState() ingotLexerState {
+func (l *Lexer) popOuterState() ingotLexerState {
 	res := l.outerStates[len(l.outerStates)-1]
 	l.outerStates = l.outerStates[:len(l.outerStates)-1]
 	return res
 }
 
-func (l *ingotLexer) pos() token.Pos {
-	return l.posAt(l.Cur)
+func (l *Lexer) pos() token.Pos {
+	return l.posAt(l.cur)
 }
 
-func (l *ingotLexer) posAt(offset int) token.Pos {
+func (l *Lexer) posAt(offset int) token.Pos {
 	return token.Pos(l.file.Base() + offset)
 }
 
-func (l *ingotLexer) posToOffset(pos token.Pos) int {
+func (l *Lexer) posToOffset(pos token.Pos) int {
 	return int(pos) - l.file.Base()
 }
 
-func (l *ingotLexer) remaining() int {
-	utils.Assert(l.Cur <= len(l.src))
-	return len(l.src) - l.Cur
+func (l *Lexer) remaining() int {
+	utils.Assert(l.cur <= len(l.src))
+	return len(l.src) - l.cur
 }
 
-func (l *ingotLexer) blankOutIngotCodeAndResetScanner() {
-	for i := l.blankedCur; i < l.Cur; i++ {
+func (l *Lexer) blankOutIngotCodeAndResetScanner() {
+	for i := l.blankedCur; i < l.cur; i++ {
 		l.src[i] = ' '
 	}
-	l.blankedCur = l.Cur
+	l.blankedCur = l.cur
 	l.goScanner.Init(l.file, l.src, l.scanErrorHandler, scanner.ScanComments)
 	l.prevGoTok = token.ILLEGAL
 }
 
-func (l *ingotLexer) newToken(pos token.Pos, tok token.Token, lit string) ingotToken {
+func (l *Lexer) newToken(pos token.Pos, tok token.Token, lit string) ingotToken {
 	return ingotToken{
-		Type:   tok,
+		Kind:   tok,
 		Pos:    pos,
 		Offset: l.posToOffset(pos),
 		Lit:    lit,
 	}
 }
 
-func (l *ingotLexer) eof() ingotToken {
+func (l *Lexer) eof() ingotToken {
 	return l.newToken(l.posAt(len(l.src)), token.EOF, "")
 }
 
-func (l *ingotLexer) illegal(at int) ingotToken {
+func (l *Lexer) illegal(at int) ingotToken {
 	return l.newToken(l.posAt(at), token.ILLEGAL, string(l.src[at:]))
 }
 
-func (l *ingotLexer) scanErrorHandler(pos token.Position, msg string) {
+func (l *Lexer) scanErrorHandler(pos token.Position, msg string) {
 	fmt.Printf("ERROR: %s\t%s", pos, msg)
 }
 
@@ -440,45 +434,194 @@ func tokenCanPrecedeTag(tok token.Token) bool {
 // ============================================================================
 // PARSER
 
-type ingotParser struct {
-	l      *ingotLexer
-	errors []error // TODO(ben): Better error type
+type Parser struct {
+	l      *Lexer
+	errors []ParserError // TODO(ben): Better error type
+
+	peeked *ingotToken
 }
 
-func (p *ingotParser) parseGoFile() (ASTNode, bool) {
-	// Runs of Go tokens with Ingot expressions here and there
-	f := ASTNode{Type: ASTFile}
-	goStart := 0
+func NewParser(lexer *Lexer) Parser {
+	return Parser{
+		l: lexer,
+	}
+}
+
+type ParserError struct {
+	Message string
+	Pos     token.Pos
+}
+
+func (e *ParserError) String() string {
+	return fmt.Sprintf("%v: %s", e.Pos, e.Message)
+}
+
+func (p *Parser) err[T any](v T, at token.Pos, msg string, args ...any) (T, bool) {
+	p.errors = append(p.errors, ParserError{
+		Message: fmt.Sprintf(msg, args...),
+		Pos:     at,
+	})
+	return v, false
+}
+
+func (p *Parser) expect(kind token.Token) (ingotToken, bool) {
+	tok := p.next()
+	return tok, tok.Kind == kind
+}
+
+func (p *Parser) next() ingotToken {
+	if p.peeked != nil {
+		res := *p.peeked
+		p.peeked = nil
+		return res
+	}
+	return p.l.Lex()
+}
+
+func (p *Parser) peek() ingotToken {
+	utils.Assert(p.peeked == nil)
+	tok := p.l.Lex()
+	p.peeked = &tok
+	return tok
+}
+
+// Parses an "Ingot list", which is just a sequence of Go code and Ingot tags, up until the
+// provided delimiter. Does not consume the delimiter.
+func (p *Parser) parseIngotList(delimiter token.Token) (ASTNode, bool) {
+	// Runs of Go tokens with Ingot tags here and there
+	list := ASTNode{Kind: ASTList}
+	overallStart, overallEnd := p.l.cur, p.l.cur
+	goStart := p.l.cur
 	for {
-		tok := p.l.Lex()
-		if !tok.Valid() {
-			p.errors = append(p.errors, fmt.Errorf("invalid token: %v", tok))
-			return f, false
-		}
-		if tok.Type == token.EOF {
+		tok := p.peek()
+		if tok.Kind == delimiter {
 			break
 		}
+		overallEnd = tok.EndOffset() // NOTE(ben): Make sure to exclude the delimiter from the result nodes' lengths.
 
-		if !tokenIsGo(tok.Type) {
-			f.Children = append(f.Children, ASTNode{
-				Type:   ASTGoSource,
-				Offset: goStart,
-				Length: tok.Offset - goStart,
-			})
+		if tok.Kind == token.ILLEGAL {
+			return p.err(list, tok.Pos, "invalid token")
+		} else if tokenIsGo(tok.Kind) {
+			p.next()
+		} else {
+			if overallEnd-goStart > 0 {
+				list.Children = append(list.Children, ASTNode{
+					Kind:   ASTGoSource,
+					Offset: goStart,
+					Length: overallEnd - goStart,
+				})
+			}
 			tag, ok := p.parseTag()
 			if !ok {
-				return f, false
+				return list, false
 			}
-			f.Children = append(f.Children, tag)
-			goStart = p.l.Cur
+			list.Children = append(list.Children, tag)
+			goStart = p.l.cur
 		}
 	}
-	f.Length = p.l.Cur
-	return f, true
+	if overallEnd-goStart > 0 {
+		list.Children = append(list.Children, ASTNode{
+			Kind:   ASTGoSource,
+			Offset: goStart,
+			Length: overallEnd - goStart,
+		})
+	}
+
+	list.Length = overallEnd - overallStart
+	return list, true
 }
 
-func (p *ingotParser) parseTag() (ASTNode, bool) {
-	return ASTNode{}, false
+func (p *Parser) parseTag() (ASTNode, bool) {
+	t := ASTNode{Kind: ASTTag}
+
+	// Parse tag start
+	if tok, ok := p.expect(TagStart); ok {
+		t.Offset = tok.Offset
+	} else {
+		return p.err(t, tok.Pos, "expected '<' to open tag")
+	}
+	if name, ok := p.expect(token.IDENT); ok {
+		t.TagName = name.Lit
+	} else {
+		return p.err(t, name.Pos, "expected tag name")
+	}
+
+	// Parse attributes
+	for {
+		tok := p.peek()
+		if tok.Kind != token.IDENT {
+			break
+		}
+		if att, ok := p.parseAttribute(); ok {
+			t.TagAttributes = append(t.TagAttributes, att)
+		} else {
+			return t, false // NOTE(ben): parseAttribute already emitted errors
+		}
+	}
+
+	// Parse tag end / contents
+	tagEnd := p.next()
+	switch tagEnd.Kind {
+	case TagEndUnclosed:
+		if tagContents, ok := p.parseTagContents(); ok {
+			t.Children = tagContents
+		} else {
+			return t, false // NOTE(ben): parseTagContents already emitted errors
+		}
+
+		// Parse closing tag
+		// TODO(ben)
+	case TagEndClosed:
+		t.Length = tagEnd.EndOffset() - t.Offset
+	default:
+		return p.err(t, tagEnd.Pos, "expected end of tag")
+	}
+
+	return t, true
+}
+
+func (p *Parser) parseAttribute() (Attribute, bool) {
+	var att Attribute
+
+	// Attribute name
+	if name, ok := p.expect(token.IDENT); ok {
+		att.Name = name.Lit
+	} else {
+		return p.err(att, name.Pos, "expected attribute name")
+	}
+
+	// =
+	if eq, ok := p.expect(Eq); !ok {
+		return p.err(att, eq.Pos, "expected '=' for attribute")
+	}
+
+	// expr (either string or Go expression)
+	exprStart := p.next()
+	switch exprStart.Kind {
+	case token.STRING:
+		att.Value = ASTNode{
+			Kind:   ASTGoSource,
+			Offset: exprStart.Offset,
+			Length: len(exprStart.Lit),
+		}
+	case GoExprStart:
+		if expr, ok := p.parseIngotList(GoExprEnd); ok {
+			att.Value = expr
+		} else {
+			return p.err(att, exprStart.Pos, "expected Go expression")
+		}
+		_, ok := p.expect(GoExprEnd)
+		utils.Assert(ok)
+	default:
+		return p.err(att, exprStart.Pos, "expected attribute value")
+	}
+
+	return att, true
+}
+
+func (p *Parser) parseTagContents() ([]ASTNode, bool) {
+	var res []ASTNode
+	return p.err(res, 0, "not implemented")
 }
 
 func tokenIsGo(tok token.Token) bool {
