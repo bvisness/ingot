@@ -18,16 +18,15 @@ func ParseFile(filename string, src []byte, out io.Writer) {
 	// the source because it will actually overwrite the source with whitespace
 	// as part of babysitting the standard Go lexer.
 	l.src = slices.Clone(src)
-	l.fset = token.NewFileSet()
-	l.file = l.fset.AddFile(filename, l.fset.Base(), len(src))
-	l.file.SetLinesForContent(src)
+	l.fset = NewFileSet()
+	l.file = l.fset.AddFile(filename, src)
 
 	l.goScanner.Init(l.file, src, l.scanErrorHandler, scanner.ScanComments)
 
 	p := NewParser(&l)
 	parsed, ok := p.parseIngotList(token.EOF)
-	fmt.Printf("%#v\n", parsed)
 	fmt.Printf("%s\n", parsed.Dump())
+	parsed.Validate()
 	if !ok {
 		// TODO(ben): Better error handling (but I don't yet know what I want this
 		// function's own API to be)
@@ -76,7 +75,7 @@ var operators = []operator{
 
 type Lexer struct {
 	src  []byte
-	fset *token.FileSet
+	fset *FileSet
 	file *token.File
 
 	state       ingotLexerState
@@ -92,6 +91,10 @@ type Lexer struct {
 	blankedCur int
 }
 
+func (l *Lexer) Pos(offset int) token.Pos {
+	return l.file.Pos(offset)
+}
+
 type ingotLexerState int
 
 const (
@@ -104,12 +107,10 @@ const (
 type ingotToken struct {
 	// The token's kind.
 	Kind token.Token
-	// The token's position as a [token.Pos] (for error messages or whatever).
+	// The token's position as a [token.Pos].
 	Pos token.Pos
-	// The token's offset in its source file.
-	Offset int
-	// The characters making up the token.
-	Lit string
+	// The token's length in the source
+	Len int
 }
 
 func (t *ingotToken) String() string {
@@ -120,8 +121,21 @@ func (t ingotToken) Valid() bool {
 	return t.Kind != token.ILLEGAL
 }
 
-func (t ingotToken) EndOffset() int {
-	return t.Offset + len(t.Lit)
+func (t ingotToken) Offset(fset *FileSet) int {
+	return fset.OffsetInFile(t.Pos)
+}
+
+func (t ingotToken) End() token.Pos {
+	return t.Pos + token.Pos(t.Len)
+}
+
+func (t ingotToken) EndOffset(fset *FileSet) int {
+	return t.Offset(fset) + t.Len
+}
+
+func (t ingotToken) Lit(fset *FileSet) string {
+	off := t.Offset(fset)
+	return string(fset.SourceForPos(t.Pos)[off : off+t.Len])
 }
 
 // NOTE(ben): The final "literal" return value is normalized somewhat to always
@@ -215,7 +229,7 @@ func (l *Lexer) Lex() ingotToken {
 				l.pushOuterState()
 				l.state = ilStateTag
 			default:
-				panic(fmt.Sprintf("unexpected operator %s", tok.Lit))
+				panic(fmt.Sprintf("unexpected operator %s", tok.Lit(l.fset)))
 			}
 			return tok
 		}
@@ -370,10 +384,9 @@ func (l *Lexer) blankOutIngotCodeAndResetScanner() {
 
 func (l *Lexer) newToken(pos token.Pos, tok token.Token, lit string) ingotToken {
 	return ingotToken{
-		Kind:   tok,
-		Pos:    pos,
-		Offset: l.posToOffset(pos),
-		Lit:    lit,
+		Kind: tok,
+		Pos:  pos,
+		Len:  len(lit),
 	}
 }
 
@@ -493,14 +506,15 @@ func (p *Parser) peek() ingotToken {
 func (p *Parser) parseIngotList(delimiter token.Token) (*ASTNode, bool) {
 	// Runs of Go tokens with Ingot tags here and there
 	list := &ASTNode{Kind: ASTList}
-	overallStart, overallEnd := p.l.cur, p.l.cur
-	goStart := p.l.cur
+	overallStart := p.l.Pos(p.l.cur)
+	overallEnd := overallStart
+	goStart := overallStart
 	for {
 		tok := p.peek()
 		if tok.Kind == delimiter {
 			break
 		}
-		overallEnd = tok.EndOffset() // NOTE(ben): Make sure to exclude the delimiter from the result nodes' lengths.
+		overallEnd = tok.End() // NOTE(ben): Make sure to exclude the delimiter from the result nodes' lengths.
 
 		if tok.Kind == token.ILLEGAL {
 			return p.err(list, tok.Pos, "invalid token")
@@ -509,9 +523,9 @@ func (p *Parser) parseIngotList(delimiter token.Token) (*ASTNode, bool) {
 		} else {
 			if overallEnd-goStart > 0 {
 				list.Children = append(list.Children, &ASTNode{
-					Kind:   ASTGoSource,
-					Offset: goStart,
-					Length: overallEnd - goStart,
+					Kind: ASTGoSource,
+					Pos:  goStart,
+					Len:  int(overallEnd - goStart),
 				})
 			}
 			tag, ok := p.parseTag()
@@ -519,18 +533,18 @@ func (p *Parser) parseIngotList(delimiter token.Token) (*ASTNode, bool) {
 				return list, false
 			}
 			list.Children = append(list.Children, tag)
-			goStart = p.l.cur
+			goStart = p.l.Pos(p.l.cur)
 		}
 	}
 	if overallEnd-goStart > 0 {
 		list.Children = append(list.Children, &ASTNode{
-			Kind:   ASTGoSource,
-			Offset: goStart,
-			Length: overallEnd - goStart,
+			Kind: ASTGoSource,
+			Pos:  goStart,
+			Len:  int(overallEnd - goStart),
 		})
 	}
 
-	list.Length = overallEnd - overallStart
+	list.Len = int(overallEnd - overallStart)
 	return list, true
 }
 
@@ -539,7 +553,7 @@ func (p *Parser) parseTag() (*ASTNode, bool) {
 
 	// Parse tag start
 	if tok, ok := p.expect(TagStart); ok {
-		t.Offset = tok.Offset
+		t.Pos = tok.Pos
 	} else {
 		return p.err(t, tok.Pos, "expected '<' to open tag")
 	}
@@ -547,7 +561,7 @@ func (p *Parser) parseTag() (*ASTNode, bool) {
 	// Parse tag name
 	// TODO(ben): Fragments
 	if name, ok := p.expect(token.IDENT); ok {
-		t.TagName = name.Lit
+		t.TagName = name.Lit(p.l.fset)
 	} else {
 		return p.err(t, name.Pos, "expected tag name")
 	}
@@ -578,7 +592,7 @@ func (p *Parser) parseTag() (*ASTNode, bool) {
 		// Parse closing tag
 		// TODO(ben)
 	case TagEndClosed:
-		t.Length = tagEnd.EndOffset() - t.Offset
+		t.Len = int(tagEnd.End() - t.Pos)
 	default:
 		return p.err(t, tagEnd.Pos, "expected end of tag")
 	}
@@ -591,7 +605,7 @@ func (p *Parser) parseAttribute() (Attribute, bool) {
 
 	// Attribute name
 	if name, ok := p.expect(token.IDENT); ok {
-		att.Name = name.Lit
+		att.Name = name.Lit(p.l.fset)
 	} else {
 		return p.err(att, name.Pos, "expected attribute name")
 	}
@@ -607,9 +621,9 @@ func (p *Parser) parseAttribute() (Attribute, bool) {
 	case token.STRING:
 		p.next()
 		att.Value = &ASTNode{
-			Kind:   ASTGoSource,
-			Offset: exprStart.Offset,
-			Length: len(exprStart.Lit),
+			Kind: ASTGoSource,
+			Pos:  exprStart.Pos,
+			Len:  exprStart.Len,
 		}
 	case GoExprStart:
 		if expr, ok := p.parseGoExpression( /*allowControlFlow=*/ false); ok {
@@ -633,9 +647,9 @@ contents:
 		case Text:
 			p.next()
 			res = append(res, &ASTNode{
-				Kind:   ASTText,
-				Offset: tok.Offset,
-				Length: tok.EndOffset() - tok.Offset,
+				Kind: ASTText,
+				Pos:  tok.Pos,
+				Len:  tok.Len,
 			})
 		case GoExprStart:
 			expr, ok := p.parseGoExpression( /*allowControlFlow=*/ true)
@@ -663,7 +677,7 @@ contents:
 				return p.err(res, tok.Pos, "expected \"{{ end }}\", not a closing tag")
 			}
 			if name, ok := p.expect(token.IDENT); ok {
-				if name.Lit != opening.TagName {
+				if name.Lit(p.l.fset) != opening.TagName {
 					// TODO(ben): Swanky add-on error info showing the opening tag
 					// (probably just a "note"-style error appended as well)
 					return p.err(res, name.Pos, "incorrect closing tag name (expected %s)", opening.TagName)
@@ -685,7 +699,7 @@ contents:
 func (p *Parser) parseGoExpression(allowControlFlow bool) (*ASTNode, bool) {
 	n := &ASTNode{Kind: ASTList}
 	if start, ok := p.expect(GoExprStart); ok {
-		n.Offset = start.Offset
+		n.Pos = start.Pos
 	} else {
 		return p.err(n, start.Pos, "expected '{{' to start Go expression")
 	}
@@ -693,12 +707,12 @@ func (p *Parser) parseGoExpression(allowControlFlow bool) (*ASTNode, bool) {
 	// NOTE(ben): Parse first token, telling us if it's control flow.
 	firstTok := p.peek()
 	isControlFlow := firstTok.Kind == token.FOR || firstTok.Kind == token.IF ||
-		(firstTok.Kind == token.IDENT && firstTok.Lit == "end")
+		(firstTok.Kind == token.IDENT && firstTok.Lit(p.l.fset) == "end")
 	if isControlFlow {
 		if !allowControlFlow {
 			return p.err(n, firstTok.Pos, "control flow expressions are not allowed here")
 		}
-		switch firstTok.Lit {
+		switch firstTok.Lit(p.l.fset) {
 		case "for":
 			n.Kind = ASTFor
 		case "if":
@@ -717,7 +731,7 @@ func (p *Parser) parseGoExpression(allowControlFlow bool) (*ASTNode, bool) {
 	// NOTE(ben): Early-out for {{ end }} without parsing an expression
 	if n.Kind == ASTEnd {
 		if end, ok := p.expect(GoExprEnd); ok {
-			n.Length = end.EndOffset() - n.Offset
+			n.Len = int(end.End() - n.Pos)
 			return n, true
 		} else {
 			return p.err(n, end.Pos, "expected '}}' to close \"{{ end }}\"")

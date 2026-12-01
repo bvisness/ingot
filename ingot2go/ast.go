@@ -1,6 +1,11 @@
 package ingot2go
 
-import "strings"
+import (
+	"go/token"
+	"strings"
+
+	"github.com/bvisness/ingot/utils"
+)
 
 type ASTNodeKind int
 
@@ -39,8 +44,9 @@ func (k ASTNodeKind) String() string {
 }
 
 type ASTNode struct {
-	Kind           ASTNodeKind
-	Offset, Length int
+	Kind ASTNodeKind
+	Pos  token.Pos
+	Len  int
 
 	Children []*ASTNode
 
@@ -50,9 +56,35 @@ type ASTNode struct {
 	Condition *ASTNode // For `if` and `for`
 }
 
+func (n *ASTNode) Offset(fset *FileSet) int {
+	return fset.OffsetInFile(n.Pos)
+}
+
+func (n *ASTNode) EndOffset(fset *FileSet) int {
+	return n.Offset(fset) + n.Len
+}
+
+func (n *ASTNode) Lit(fset *FileSet) string {
+	off := fset.OffsetInFile(n.Pos)
+	return string(fset.SourceForPos(n.Pos)[off : off+n.Len])
+}
+
 type Attribute struct {
 	Name  string
 	Value *ASTNode
+}
+
+func (n *ASTNode) Validate() {
+	utils.Assert(n.Kind != ASTInvalid, "all nodes must have a kind")
+	utils.Assert(n.Kind != ASTEnd, "end nodes must only be used during AST construction")
+	utils.Assert(n.Len > 0, "empty nodes are not allowed")
+	if n.Kind == ASTIf || n.Kind == ASTFor {
+		utils.Assert(n.Condition, "ifs and fors must have conditions")
+		n.Condition.Validate()
+	}
+	for _, child := range n.Children {
+		child.Validate()
+	}
 }
 
 func (n *ASTNode) Dump() string {
