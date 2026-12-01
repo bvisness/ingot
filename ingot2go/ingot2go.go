@@ -25,7 +25,7 @@ func ParseFile(filename string, src []byte, out io.Writer) {
 
 	p := NewParser(&l)
 	parsed, ok := p.parseIngotList(token.EOF)
-	fmt.Printf("%s\n", parsed.Dump())
+	fmt.Printf("%s\n", parsed.Dump(p.l.fset))
 	parsed.Validate()
 	if !ok {
 		// TODO(ben): Better error handling (but I don't yet know what I want this
@@ -89,10 +89,6 @@ type Lexer struct {
 	goScanner  scanner.Scanner
 	prevGoTok  token.Token
 	blankedCur int
-}
-
-func (l *Lexer) Pos(offset int) token.Pos {
-	return l.file.Pos(offset)
 }
 
 type ingotLexerState int
@@ -506,9 +502,9 @@ func (p *Parser) peek() ingotToken {
 func (p *Parser) parseIngotList(delimiter token.Token) (*ASTNode, bool) {
 	// Runs of Go tokens with Ingot tags here and there
 	list := &ASTNode{Kind: ASTList}
-	overallStart := p.l.Pos(p.l.cur)
-	overallEnd := overallStart
-	goStart := overallStart
+	list.Pos = p.l.pos()
+	overallStart, overallEnd := list.Pos, list.Pos
+	goStart := list.Pos
 	for {
 		tok := p.peek()
 		if tok.Kind == delimiter {
@@ -533,7 +529,7 @@ func (p *Parser) parseIngotList(delimiter token.Token) (*ASTNode, bool) {
 				return list, false
 			}
 			list.Children = append(list.Children, tag)
-			goStart = p.l.Pos(p.l.cur)
+			goStart = p.l.pos()
 		}
 	}
 	if overallEnd-goStart > 0 {
@@ -588,9 +584,7 @@ func (p *Parser) parseTag() (*ASTNode, bool) {
 		} else {
 			return t, false // NOTE(ben): parseTagContents already emitted errors
 		}
-
-		// Parse closing tag
-		// TODO(ben)
+		t.Len = int(p.l.pos() - t.Pos)
 	case TagEndClosed:
 		t.Len = int(tagEnd.End() - t.Pos)
 	default:
@@ -742,8 +736,9 @@ func (p *Parser) parseGoExpression(allowControlFlow bool) (*ASTNode, bool) {
 	if !ok {
 		return expr, false
 	}
-	_, ok = p.expect(GoExprEnd)
+	exprEnd, ok := p.expect(GoExprEnd)
 	utils.Assert(ok)
+	n.Len = int(exprEnd.End() - n.Pos)
 
 	if isControlFlow {
 		n.Condition = expr
@@ -751,6 +746,7 @@ func (p *Parser) parseGoExpression(allowControlFlow bool) (*ASTNode, bool) {
 		// NOTE(ben): Parse the control flow expression's body
 		if contents, ok := p.parseTagContents(n); ok {
 			n.Children = contents
+			n.Len = int(p.l.pos() - n.Pos)
 		} else {
 			return n, false
 		}

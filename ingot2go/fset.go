@@ -1,6 +1,10 @@
 package ingot2go
 
-import "go/token"
+import (
+	"go/token"
+
+	"github.com/bvisness/ingot/utils"
+)
 
 // For reasons known only to the devil himself, Go's [token.FileSet] stores
 // everything you would ever need to know about a file EXCEPT the actual
@@ -27,13 +31,16 @@ func (s *FileSet) AddFile(filename string, src []byte) *token.File {
 }
 
 func (s *FileSet) File(p token.Pos) (f *token.File) {
+	utils.Assert(p != token.NoPos)
 	return s.fset.File(p)
 }
 
 func (s *FileSet) SourceForPos(p token.Pos) []byte {
+	utils.Assert(p != token.NoPos)
 	return s.Sources[s.fset.File(p)]
 }
 
 func (s *FileSet) OffsetInFile(p token.Pos) int {
+	utils.Assert(p != token.NoPos)
 	return s.fset.File(p).Offset(p)
 }

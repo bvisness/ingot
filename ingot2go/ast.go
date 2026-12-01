@@ -87,13 +87,27 @@ func (n *ASTNode) Validate() {
 	}
 }
 
-func (n *ASTNode) Dump() string {
+func (n *ASTNode) Dump(fset *FileSet) string {
 	var b strings.Builder
-	n.dumpImpl(&b, 0)
+	n.dumpImpl(fset, &b, 0)
 	return b.String()
 }
 
-func (n *ASTNode) dumpImpl(b *strings.Builder, indent int) {
+func (n *ASTNode) dumpImpl(fset *FileSet, b *strings.Builder, indent int) {
+	const maxPreviewLen = 20
+
+	sanitize := func(s string) string {
+		return strings.ReplaceAll(
+			strings.ReplaceAll(
+				strings.ReplaceAll(s, "\n", "\\n"),
+				"\"", "\\\"",
+			),
+			"\t", "\\t",
+		)
+	}
+
+	lit := n.Lit(fset)
+
 	for i := 0; i < indent; i++ {
 		b.WriteString("  ")
 	}
@@ -102,10 +116,20 @@ func (n *ASTNode) dumpImpl(b *strings.Builder, indent int) {
 	if n.TagName != "" {
 		b.WriteString("TagName=")
 		b.WriteString(n.TagName)
+		b.WriteString(", ")
 	}
+	b.WriteString("\"")
+	if len(lit) <= maxPreviewLen {
+		b.WriteString(sanitize(lit))
+	} else {
+		b.WriteString(sanitize(lit[:maxPreviewLen/2]))
+		b.WriteString("…")
+		b.WriteString(sanitize(lit[len(lit)-maxPreviewLen/2:]))
+	}
+	b.WriteString("\"")
 	b.WriteString(")")
 	b.WriteString("\n")
 	for _, child := range n.Children {
-		child.dumpImpl(b, indent+1)
+		child.dumpImpl(fset, b, indent+1)
 	}
 }
