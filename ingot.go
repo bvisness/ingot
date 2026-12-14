@@ -57,6 +57,11 @@ func Flatten(nodeses ...NodeOrNodes) Nodes {
 	return res
 }
 
-func RenderGoValue(v any) Text {
-	return Text(fmt.Sprintf("%v", v))
+func RenderExpression(v any) Nodes {
+	// NOTE(ben): Can't just return Node, because the bare Node interface can't
+	// itself have a Nodes method...whatever, man.
+	if asNode, ok := v.(Node); ok {
+		return Nodes{asNode}
+	}
+	return Nodes{Text(fmt.Sprintf("%v", v))}
 }

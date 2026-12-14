@@ -25,9 +25,7 @@ func Foo(names []string) ingot.Node {
 							}
 							return nil
 						})(),
-						(func() ingot.NodeOrNodes {
-							return ingot.RenderGoValue(name)
-						})(),
+						ingot.RenderExpression(name),
 						ingot.Text("\n    "),
 					}...)
 				}

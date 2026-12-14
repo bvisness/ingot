@@ -11,10 +11,11 @@ type ASTNodeKind int
 
 const (
 	ASTInvalid  ASTNodeKind = iota
-	ASTList                 // Just multiple nodes, glom their children together. Used for files and Go expressions with Ingot in them.
+	ASTList                 // Just a raw list of nodes to be emitted back to back with nothing between. Used for Go code with Ingot inside.
 	ASTGoSource             // Go source code, emit as-is.
 	ASTTag                  // Ingot tag, to be transpiled.
 	ASTText                 // Ingot text contents.
+	ASTExpr                 // A {{ }} expression in Ingot contents. Children are rendered like a list.
 	ASTFor                  // Ingot for loop.
 	ASTIf                   // Ingot if statement.
 	ASTEnd                  // Ingot end statement, only used while constructing the AST.
@@ -32,6 +33,8 @@ func (k ASTNodeKind) String() string {
 		return "Tag"
 	case ASTText:
 		return "Text"
+	case ASTExpr:
+		return "Expr"
 	case ASTFor:
 		return "For"
 	case ASTIf:

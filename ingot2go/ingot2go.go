@@ -708,7 +708,7 @@ contents:
 }
 
 func (p *Parser) parseGoExpression(allowControlFlow bool) (*ASTNode, bool) {
-	n := &ASTNode{Kind: ASTList}
+	n := &ASTNode{Kind: ASTExpr}
 	if start, ok := p.expect(GoExprStart); ok {
 		n.Pos = start.Pos
 	} else {
@@ -825,6 +825,14 @@ func transpileNode(fset *FileSet, n *ASTNode, w io.Writer) error {
 		w.Write([]byte("ingot.Text(`"))
 		w.Write([]byte(n.Lit(fset))) // TODO(ben): Escape backticks (only?)
 		w.Write([]byte("`)"))        // no newline
+	case ASTExpr:
+		w.Write([]byte("ingot.RenderExpression("))
+		for _, child := range n.Children {
+			if err := transpileNode(fset, child, w); err != nil {
+				return err
+			}
+		}
+		w.Write([]byte(")"))
 	case ASTFor:
 		w.Write([]byte("(func() ingot.Nodes {\n"))
 		w.Write([]byte("    var __ingot_loopresult []ingot.NodeOrNodes\n"))
