@@ -460,11 +460,13 @@ type Parser struct {
 	errors []ParserError // TODO(ben): Better error type
 
 	peeked *ingotToken
+	pos    token.Pos // NOTE(ben): Peeking shouldn't move the "current" position.
 }
 
 func NewParser(lexer *Lexer) Parser {
 	return Parser{
-		l: lexer,
+		l:   lexer,
+		pos: lexer.pos(),
 	}
 }
 
@@ -494,12 +496,19 @@ func (p *Parser) next() ingotToken {
 	if p.peeked != nil {
 		res := *p.peeked
 		p.peeked = nil
+		p.pos = p.l.pos()
 		return res
 	}
-	return p.l.Lex()
+	tok := p.l.Lex()
+	p.pos = p.l.pos()
+	return tok
 }
 
 func (p *Parser) peek() ingotToken {
+	if p.peeked != nil {
+		return *p.peeked
+	}
+
 	tok := p.l.Lex()
 	p.peeked = &tok
 	return tok
@@ -510,7 +519,7 @@ func (p *Parser) peek() ingotToken {
 func (p *Parser) parseIngotList(delimiter token.Token) (*ASTNode, bool) {
 	// Runs of Go tokens with Ingot tags here and there
 	list := &ASTNode{Kind: ASTList}
-	list.Pos = p.l.pos()
+	list.Pos = p.pos
 	overallStart, overallEnd := list.Pos, list.Pos
 	goStart := list.Pos
 	for {
@@ -537,7 +546,7 @@ func (p *Parser) parseIngotList(delimiter token.Token) (*ASTNode, bool) {
 				return list, false
 			}
 			list.Children = append(list.Children, tag)
-			goStart = p.l.pos()
+			goStart = p.pos
 		}
 	}
 	if overallEnd-goStart > 0 {
@@ -592,7 +601,7 @@ func (p *Parser) parseTag() (*ASTNode, bool) {
 		} else {
 			return t, false // NOTE(ben): parseTagContents already emitted errors
 		}
-		t.Len = int(p.l.pos() - t.Pos)
+		t.Len = int(p.pos - t.Pos)
 	case TagEndClosed:
 		t.Len = int(tagEnd.End() - t.Pos)
 	default:
@@ -754,7 +763,7 @@ func (p *Parser) parseGoExpression(allowControlFlow bool) (*ASTNode, bool) {
 		// NOTE(ben): Parse the control flow expression's body
 		if contents, ok := p.parseTagContents(n); ok {
 			n.Children = contents
-			n.Len = int(p.l.pos() - n.Pos)
+			n.Len = int(p.pos - n.Pos)
 		} else {
 			return n, false
 		}
