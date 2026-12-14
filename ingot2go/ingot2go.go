@@ -153,7 +153,7 @@ func (l *Lexer) Lex() ingotToken {
 		l.cur = scannerOffset(&l.goScanner)
 
 		if tokenCanPrecedeTag(l.prevGoTok) && tok == token.LSS {
-			// NOTE(ben): Saw '<' in a place where tags can go; switch to Ingot and
+			// NOTE(ben): Saw '<' in a place that supports tags; switch to Ingot and
 			// re-lex the '<' as a tag start
 			l.pushOuterState()
 			l.state = ilStateTag
@@ -529,7 +529,7 @@ func (p *Parser) parseIngotList(delimiter token.Token) (*ASTNode, bool) {
 				list.Children = append(list.Children, &ASTNode{
 					Kind: ASTGoSource,
 					Pos:  goStart,
-					Len:  int(overallEnd - goStart),
+					Len:  int(tok.Pos - goStart),
 				})
 			}
 			tag, ok := p.parseTag()

@@ -82,8 +82,11 @@ func (n *ASTNode) Validate() {
 		utils.Assert(n.Condition, "ifs and fors must have conditions")
 		n.Condition.Validate()
 	}
+	var lastNodeEnd token.Pos = -1
 	for _, child := range n.Children {
+		utils.Assert(child.Pos >= lastNodeEnd, "siblings must not overlap")
 		child.Validate()
+		lastNodeEnd = child.Pos + token.Pos(child.Len)
 	}
 }
 
