@@ -855,7 +855,8 @@ func transpileNode(fset *FileSet, n *ASTNode, w io.Writer) error {
 		}
 		w.Write([]byte("        }...)\n"))
 		w.Write([]byte("    }\n"))
-		w.Write([]byte("})")) // no newline
+		w.Write([]byte("    return ingot.Flatten(__ingot_loopresult...)"))
+		w.Write([]byte("})()")) // no newline
 	case ASTIf:
 		w.Write([]byte("(func() ingot.Nodes {"))
 		w.Write([]byte("    if "))
@@ -874,7 +875,7 @@ func transpileNode(fset *FileSet, n *ASTNode, w io.Writer) error {
 		w.Write([]byte("        )\n"))
 		w.Write([]byte("    }\n"))
 		w.Write([]byte("    return nil\n"))
-		w.Write([]byte("})")) // no newline
+		w.Write([]byte("})()")) // no newline
 	default:
 		panic(fmt.Errorf("unknown node kind %v", n.Kind))
 	}
