@@ -1,7 +1,9 @@
 package ingot2go
 
 import (
+	"bytes"
 	"fmt"
+	"go/format"
 	"go/scanner"
 	"go/token"
 	"io"
@@ -35,6 +37,12 @@ func ParseFile(filename string, src []byte, out io.Writer) {
 		}
 		panic("failed to parse")
 	}
+	output, err := transpileFile(p.l.fset, parsed)
+	if err != nil {
+		fmt.Printf("ERROR: %v\n", err)
+		panic("failed to transpile")
+	}
+	fmt.Printf("%s\n", string(output))
 }
 
 // ============================================================================
@@ -763,3 +771,91 @@ func tokenIsGo(tok token.Token) bool {
 
 // ============================================================================
 // TRANSPILING TO GO
+
+func transpileFile(fset *FileSet, fileNode *ASTNode) ([]byte, error) {
+	var buf bytes.Buffer
+	err := transpileNode(fset, fileNode, &buf)
+	if err != nil {
+		return nil, err
+	}
+	unformatted := buf.Bytes()
+	fmt.Printf("%s\n", string(unformatted))
+	formatted, err := format.Source(unformatted)
+	if err != nil {
+		return nil, err
+	}
+	return formatted, nil
+}
+
+func transpileNode(fset *FileSet, n *ASTNode, w io.Writer) error {
+	switch n.Kind {
+	case ASTList:
+		for _, child := range n.Children {
+			if err := transpileNode(fset, child, w); err != nil {
+				return err
+			}
+		}
+	case ASTGoSource:
+		if _, err := w.Write([]byte(n.Lit(fset))); err != nil {
+			return err
+		}
+	case ASTTag:
+		w.Write([]byte("&ingot.Elem{\n"))
+		w.Write([]byte("    Name: \"" + n.TagName + "\"\n"))
+		w.Write([]byte("    Attributes: nil,\n")) // TODO(ben): attributes!
+		w.Write([]byte("    Children: ingot.Flatten(\n"))
+		for _, child := range n.Children {
+			if err := transpileNode(fset, child, w); err != nil {
+				return err
+			}
+			w.Write([]byte(",\n"))
+		}
+		w.Write([]byte("    ),\n"))
+		w.Write([]byte("}")) // no newline
+	case ASTText:
+		w.Write([]byte("ingot.Text(`"))
+		w.Write([]byte(n.Lit(fset))) // TODO(ben): Escape backticks (only?)
+		w.Write([]byte("`)"))        // no newline
+	case ASTFor:
+		w.Write([]byte("(func() ingot.Nodes {\n"))
+		w.Write([]byte("    var __ingot_loopresult []ingot.NodeOrNodes\n"))
+		w.Write([]byte("    for "))
+		// TODO(ben): What to do about newlines in these conditions? Strip all the whitespace out of everything? Not sure that will actually work overall.
+		if err := transpileNode(fset, n.Condition, w); err != nil {
+			return err
+		}
+		w.Write([]byte(" {\n"))
+		w.Write([]byte("        __ingot_loopresult = append(__ingot_loopresult, []ingot.NodeOrNodes{\n"))
+		for _, child := range n.Children {
+			if err := transpileNode(fset, child, w); err != nil {
+				return err
+			}
+			w.Write([]byte(",\n"))
+		}
+		w.Write([]byte("        }...)\n"))
+		w.Write([]byte("    }\n"))
+		w.Write([]byte("})")) // no newline
+	case ASTIf:
+		w.Write([]byte("(func() ingot.Nodes {"))
+		w.Write([]byte("    if "))
+		// TODO(ben): Ditto newline questions
+		if err := transpileNode(fset, n.Condition, w); err != nil {
+			return err
+		}
+		w.Write([]byte(" {\n"))
+		w.Write([]byte("        return ingot.Flatten(\n"))
+		for _, child := range n.Children {
+			if err := transpileNode(fset, child, w); err != nil {
+				return err
+			}
+			w.Write([]byte(",\n"))
+		}
+		w.Write([]byte("        )\n"))
+		w.Write([]byte("    }\n"))
+		w.Write([]byte("    return nil\n"))
+		w.Write([]byte("})")) // no newline
+	default:
+		panic(fmt.Errorf("unknown node kind %v", n.Kind))
+	}
+	return nil
+}
