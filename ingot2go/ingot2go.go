@@ -810,7 +810,7 @@ func transpileNode(fset *FileSet, n *ASTNode, w io.Writer) error {
 		}
 	case ASTTag:
 		w.Write([]byte("&ingot.Elem{\n"))
-		w.Write([]byte("    Name: \"" + n.TagName + "\"\n"))
+		w.Write([]byte("    Name: \"" + n.TagName + "\",\n"))
 		w.Write([]byte("    Attributes: nil,\n")) // TODO(ben): attributes!
 		w.Write([]byte("    Children: ingot.Flatten(\n"))
 		for _, child := range n.Children {
