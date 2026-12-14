@@ -43,6 +43,10 @@ func ParseFile(filename string, src []byte, out io.Writer) {
 		panic("failed to transpile")
 	}
 	fmt.Printf("%s\n", string(output))
+
+	// TODO(ben): Return the writer's error so the caller can handle it, but also
+	// return all the other errors :)
+	out.Write(output)
 }
 
 // ============================================================================

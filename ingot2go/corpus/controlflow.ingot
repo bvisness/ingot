@@ -1,0 +1,13 @@
+package template
+
+import "github.com/bvisness/ingot"
+
+func ControlFlowExample(names []string) ingot.Node {
+	return <div>
+		Hello
+		{{ for i, name := range names }}
+		 	{{ if i > 0 }}, {{ end }}{{ name }}
+		{{ end }}
+		!
+	</div>
+}

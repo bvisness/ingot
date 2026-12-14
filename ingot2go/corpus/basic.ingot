@@ -1,0 +1,9 @@
+package template
+
+import "github.com/bvisness/ingot"
+
+func Basic(name string, class string) ingot.Node {
+	return <div class={{ "foo " + <foo/> }}>
+		<p><b>Hello</b>, {{ name }}! I have 182448574729837438928374873837482384 apples. 1e :)</p>
+	</div>
+}
