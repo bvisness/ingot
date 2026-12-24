@@ -10,7 +10,7 @@ import (
 
 const indent = 1
 const gap = 2
-const wrapAt = 80
+const maxLineLength = 80
 
 type command struct {
 	Description string
@@ -37,24 +37,41 @@ func (c *command) printUsage(w io.Writer, programName string) {
 	// TODO: Wrap all the text in here
 	var hasPositional bool
 
+	type FakeHelp struct{ V bool }
+	flags := []flag{{
+		Name:        "help",
+		Help:        "Display this help and exit.",
+		StructField: reflect.ValueOf(FakeHelp{}).Type().Field(0),
+		AllowShort:  true,
+	}}
+	flags = append(flags, c.Flags...)
+
 	// Format flag descriptions / help ahead of time
 	maxDescWidth := 0
-	for i := range c.Flags {
-		f := &c.Flags[i]
+	for i := range flags {
+		f := &flags[i]
 		f.desc = flagDesc(*f)
-		f.formattedHelp = "(" + f.StructField.Type.Kind().String() + ") " + f.Help // TODO(ben): Wrap this after computing maxDescWidth across all flags
+
+		// TODO(ben): Wrap this after computing maxDescWidth across all flags
+		if fieldKind := f.StructField.Type.Kind(); fieldKind != reflect.Bool {
+			f.formattedHelp += "(" + fieldKind.String() + ") "
+		}
+		f.formattedHelp += f.Help
+		if f.Default != "" {
+			f.formattedHelp += " (default: " + f.Default + ")"
+		}
 
 		maxDescWidth = max(maxDescWidth, len(f.desc))
 	}
 
-	// Emit usage
+	// Emit usage (minus help)
 	fmt.Fprintf(w, "usage: %s", programName)
-	for _, f := range c.Flags {
-		if !f.Positional {
+	for _, f := range flags {
+		if !f.Positional && f.Name != "help" {
 			fmt.Fprintf(w, " %s", flagUsage(f))
 		}
 	}
-	for _, f := range c.Flags {
+	for _, f := range flags {
 		if f.Positional {
 			hasPositional = true
 			fmt.Fprintf(w, " %s", flagUsage(f))
@@ -69,25 +86,17 @@ func (c *command) printUsage(w io.Writer, programName string) {
 	if hasPositional {
 		fmt.Fprint(w, "\n")
 		fmt.Fprint(w, "positional arguments:\n")
-		for _, f := range c.Flags {
+		for _, f := range flags {
 			if f.Positional {
-				fmt.Fprint(w, strings.Repeat(" ", indent))
-				fmt.Fprint(w, f.desc)
-				fmt.Fprint(w, strings.Repeat(" ", maxDescWidth-len(f.desc)+gap))
-				fmt.Fprint(w, f.formattedHelp)
+				printFlagHelp(w, f, maxDescWidth)
 			}
 		}
-		fmt.Fprint(w, "\n")
 	}
 	fmt.Fprintf(w, "\n")
 	fmt.Fprintf(w, "options:\n")
-	fmt.Fprintf(w, " -h, --help\n")
-	for _, f := range c.Flags {
+	for _, f := range flags {
 		if !f.Positional {
-			fmt.Fprint(w, strings.Repeat(" ", indent))
-			fmt.Fprint(w, f.desc)
-			fmt.Fprint(w, strings.Repeat(" ", maxDescWidth-len(f.desc)+gap))
-			fmt.Fprint(w, f.formattedHelp)
+			printFlagHelp(w, f, maxDescWidth)
 		}
 	}
 	fmt.Fprintf(w, "\n")
@@ -151,6 +160,104 @@ func flagDesc(f flag) string {
 	}
 
 	return b.String()
+}
+
+func printFlagHelp(w io.Writer, f flag, maxDescWidth int) {
+	fmt.Fprint(w, strings.Repeat(" ", indent))
+	fmt.Fprint(w, f.desc)
+	fmt.Fprint(w, strings.Repeat(" ", maxDescWidth-len(f.desc)+gap))
+	fmt.Fprint(w, f.formattedHelp)
+	fmt.Fprint(w, "\n")
+}
+
+// Writes to the output but wraps the output at `maxLineLength`. Will dispatch
+// one Write to the underlying [io.Writer] per word (plus whatever whitespace
+// is necessary), so consider buffering.
+type wrapWriter struct {
+	W          io.Writer
+	lineLength int
+}
+
+func (w *wrapWriter) Write(s string, indent int) (n int, err error) {
+	totalWritten := 0
+	wr := func(out string) error {
+		n, err := w.W.Write([]byte(out))
+		totalWritten += n
+		return err
+	}
+
+	// Repeatedly advance through any whitespace, then a word (non-whitespace),
+	// wrap if necessary, then write (unconditionally). Indices ending in S are
+	// in the string, whereas ending with L means in the line. Newlines always
+	// trigger a wrap. Tabs are always four spaces because otherwise they ruin
+	// everything.
+	lastOutputEndS := 0
+	nextWordStartS := -1
+	inWord := false
+	for i := 0; i < len(s); i++ {
+		afterWordEndS := -1
+
+		doWrap := false
+		doWord := false
+
+		switch s[i] {
+		case ' ':
+			if inWord {
+				doWord = true
+				afterWordEndS = i
+			}
+		case '\n':
+			if inWord {
+				doWord = true
+				afterWordEndS = i
+			}
+			// TODO: This is all really wrong. If we see a newline then we should output the current
+			// word (wrapping if necessary), THEN wrap again. So what I am thinking is that we should
+			// move toward a model where we just have internal `wrap` and `output` methods, or something,
+			// and then we can call them directly in here in whatever order is necessary.
+			doWrap = true
+			lastOutputEndS = i
+		case '\f', '\r', '\v':
+			// ignore
+		default:
+			if !inWord {
+				nextWordStartS = i
+			}
+			inWord = true
+		}
+
+		if doWord {
+			assert(afterWordEndS >= 0)
+		}
+
+		// If we are supposed to do a word, see if it would wrap.
+		if doWord {
+			totalNextLen := afterWordEndS - lastOutputEndS
+			if w.lineLength+totalNextLen > maxLineLength {
+				doWrap = true
+			}
+		}
+
+		if doWrap {
+			if err := wr("\n"); err != nil {
+				return totalWritten, err
+			}
+			w.lineLength = 0
+			if err := wr(strings.Repeat(" ", indent)); err != nil {
+				return totalWritten, err
+			}
+			w.lineLength += indent
+			word := s[nextWordStartS:afterWordEndS]
+			if err := wr(word); err != nil {
+				return totalWritten, err
+			}
+			w.lineLength += len(word)
+		}
+
+		if didEndWord {
+
+		}
+	}
 }
 
 var reFlagName = regexp.MustCompile(`^[a-z]+(-[a-z]+)*$`)

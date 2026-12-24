@@ -7,7 +7,7 @@ import (
 
 func TestGetFlags(t *testing.T) {
 	type Args struct {
-		Filename    string `flag:"file,positional" flagdefault:"-" flaghelp:"The file to read. Defaults to stdin."`
+		Filename    string `flag:"file,positional,required" flaghelp:"The file to read."`
 		Out         string `flag:"out,short" flagdefault:"-" flaghelp:"Where to write the output file. Defaults to stdout."`
 		notExported string
 	}
