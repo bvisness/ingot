@@ -1,8 +1,11 @@
 package bflags
 
 import (
+	"bytes"
 	"os"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestGetFlags(t *testing.T) {
@@ -17,4 +20,15 @@ func TestGetFlags(t *testing.T) {
 		Flags:       getFlags(&args),
 	}
 	cmd.printUsage(os.Stderr, "test")
+}
+
+func TestWrapWriter(t *testing.T) {
+	t.Run("simple text", func(t *testing.T) {
+		var out bytes.Buffer
+		w := newWrapWriter(&out, 16)
+		w.Write(4, "The quick brown fox jumps over the lazy dog")
+		assert.Equal(t, `The quick brown
+    fox jumps over
+    the lazy dog`, out.String())
+	})
 }

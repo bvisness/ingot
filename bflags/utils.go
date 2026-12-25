@@ -7,7 +7,7 @@ import (
 
 // Panics if the provided value is falsy (so, zero). This works for booleans
 // but also normal values, through the magic of generics.
-func assert[T comparable](value T, msg ...any) {
+func _assert[T comparable](value T, msg ...any) {
 	var zero T
 	if value == zero {
 		var finalMsg strings.Builder

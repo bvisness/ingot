@@ -34,7 +34,7 @@ type flag struct {
 }
 
 func (c *command) printUsage(w io.Writer, programName string) {
-	// TODO: Wrap all the text in here
+	out := newWrapWriter(w, maxLineLength)
 	var hasPositional bool
 
 	type FakeHelp struct{ V bool }
@@ -65,41 +65,42 @@ func (c *command) printUsage(w io.Writer, programName string) {
 	}
 
 	// Emit usage (minus help)
-	fmt.Fprintf(w, "usage: %s", programName)
+	const usageIndent = len("usage: ")
+	out.Writef(usageIndent, "usage: %s", programName)
 	for _, f := range flags {
 		if !f.Positional && f.Name != "help" {
-			fmt.Fprintf(w, " %s", flagUsage(f))
+			out.Writef(usageIndent, " %s", flagUsage(f))
 		}
 	}
 	for _, f := range flags {
 		if f.Positional {
 			hasPositional = true
-			fmt.Fprintf(w, " %s", flagUsage(f))
+			out.Writef(usageIndent, " %s", flagUsage(f))
 		}
 	}
-	fmt.Fprint(w, "\n")
+	out.Write(0, "\n")
 	if c.Description != "" {
-		fmt.Fprint(w, "\n")
-		fmt.Fprint(w, c.Description)
-		fmt.Fprint(w, "\n")
+		out.Write(0, "\n")
+		out.Write(0, c.Description)
+		out.Write(0, "\n")
 	}
 	if hasPositional {
-		fmt.Fprint(w, "\n")
-		fmt.Fprint(w, "positional arguments:\n")
+		out.Write(0, "\n")
+		out.Write(indent, "positional arguments:\n")
 		for _, f := range flags {
 			if f.Positional {
-				printFlagHelp(w, f, maxDescWidth)
+				printFlagHelp(out, f, maxDescWidth)
 			}
 		}
 	}
-	fmt.Fprintf(w, "\n")
-	fmt.Fprintf(w, "options:\n")
+	out.Writef(0, "\n")
+	out.Writef(indent, "options:\n")
 	for _, f := range flags {
 		if !f.Positional {
-			printFlagHelp(w, f, maxDescWidth)
+			printFlagHelp(out, f, maxDescWidth)
 		}
 	}
-	fmt.Fprintf(w, "\n")
+	out.Writef(0, "\n")
 }
 
 // Gets e.g. "[--foo FOO]".
@@ -162,28 +163,78 @@ func flagDesc(f flag) string {
 	return b.String()
 }
 
-func printFlagHelp(w io.Writer, f flag, maxDescWidth int) {
-	fmt.Fprint(w, strings.Repeat(" ", indent))
-	fmt.Fprint(w, f.desc)
-	fmt.Fprint(w, strings.Repeat(" ", maxDescWidth-len(f.desc)+gap))
-	fmt.Fprint(w, f.formattedHelp)
-	fmt.Fprint(w, "\n")
+func printFlagHelp(out *wrapWriter, f flag, maxDescWidth int) {
+	out.Write(indent, f.desc)
+	out.Write(indent, strings.Repeat(" ", maxDescWidth-len(f.desc)+gap))
+	out.Write(indent+maxDescWidth, f.formattedHelp)
+	out.Write(indent, "\n")
 }
 
 // Writes to the output but wraps the output at `maxLineLength`. Will dispatch
-// one Write to the underlying [io.Writer] per word (plus whatever whitespace
-// is necessary), so consider buffering.
+// a fair number of intermediate writes, so consider buffering.
 type wrapWriter struct {
-	W          io.Writer
+	w        io.Writer
+	maxWidth int
+
 	lineLength int
 }
 
-func (w *wrapWriter) Write(s string, indent int) (n int, err error) {
+func newWrapWriter(w io.Writer, width int) *wrapWriter {
+	return &wrapWriter{w: w, maxWidth: width}
+}
+
+func (w *wrapWriter) Writef(indent int, s string, args ...any) (n int, err error) {
+	return w.Write(indent, fmt.Sprintf(s, args...))
+}
+
+func (w *wrapWriter) Write(indent int, s string) (n int, err error) {
 	totalWritten := 0
-	wr := func(out string) error {
-		n, err := w.W.Write([]byte(out))
-		totalWritten += n
+
+	// Write raw characters to the output and maintains w.lineLength as it goes.
+	wr := func(s string) error {
+		for _, c := range s {
+			switch c {
+			case '\n':
+				n, err := w.w.Write([]byte("\n"))
+				totalWritten += n
+				if err != nil {
+					return err
+				}
+				w.lineLength = 0
+			case '\t':
+				n, err := w.w.Write([]byte("    "))
+				totalWritten += n
+				if err != nil {
+					return err
+				}
+				w.lineLength += 4
+			default:
+				// TODO(ben): One write per char is pretty bad. We'll smooth over it
+				// with a bytes.Buffer for now, but it should be possible to chunk
+				// the writes whenever the data we write is identical to the source
+				// string (so, everything but tab?)
+				n, err := w.w.Write([]byte(string(c)))
+				totalWritten += n
+				if err != nil {
+					return err
+				}
+				w.lineLength += charWidth(c)
+			}
+		}
 		return err
+	}
+
+	// Emits a newline and indent.
+	wrap := func() error {
+		if err := wr("\n"); err != nil {
+			return err
+		}
+		w.lineLength = 0
+		if err := wr(strings.Repeat(" ", indent)); err != nil {
+			return err
+		}
+		w.lineLength += indent
+		return nil
 	}
 
 	// Repeatedly advance through any whitespace, then a word (non-whitespace),
@@ -191,72 +242,77 @@ func (w *wrapWriter) Write(s string, indent int) (n int, err error) {
 	// in the string, whereas ending with L means in the line. Newlines always
 	// trigger a wrap. Tabs are always four spaces because otherwise they ruin
 	// everything.
-	lastOutputEndS := 0
+
+	notYetOutputtedS := 0
 	nextWordStartS := -1
+	emitUpTo := func(i int) error {
+		totalNextLen := w.outputWidth(s[notYetOutputtedS:i])
+		if w.lineLength+totalNextLen > w.maxWidth {
+			if err := wrap(); err != nil {
+				return err
+			}
+			notYetOutputtedS = nextWordStartS // advance past whitespace
+		}
+		if err := wr(s[notYetOutputtedS:i]); err != nil {
+			return err
+		}
+		notYetOutputtedS = i
+		return nil
+	}
+
 	inWord := false
-	for i := 0; i < len(s); i++ {
-		afterWordEndS := -1
-
-		doWrap := false
-		doWord := false
-
-		switch s[i] {
-		case ' ':
+	for i, c := range s {
+		switch c {
+		case ' ', '\n':
+			// If not yet in a word, do nothing. Otherwise, this ends a word, so we
+			// emit it (wrapping if necessary).
 			if inWord {
-				doWord = true
-				afterWordEndS = i
+				if err := emitUpTo(i); err != nil {
+					return totalWritten, err
+				}
 			}
-		case '\n':
-			if inWord {
-				doWord = true
-				afterWordEndS = i
+
+			// And then, if we saw a newline, emit that too, regardless of whether or
+			// not we emitted a word (or if it was preceded by spaces or whatever).
+			if c == '\n' {
+				if err := wrap(); err != nil {
+					return totalWritten, err
+				}
+				notYetOutputtedS = i + 1
 			}
-			// TODO: This is all really wrong. If we see a newline then we should output the current
-			// word (wrapping if necessary), THEN wrap again. So what I am thinking is that we should
-			// move toward a model where we just have internal `wrap` and `output` methods, or something,
-			// and then we can call them directly in here in whatever order is necessary.
-			doWrap = true
-			lastOutputEndS = i
 		case '\f', '\r', '\v':
-			// ignore
+			// ignore entirely
 		default:
 			if !inWord {
 				nextWordStartS = i
 			}
 			inWord = true
 		}
-
-		if doWord {
-			assert(afterWordEndS >= 0)
+	}
+	if inWord {
+		if err := emitUpTo(len(s)); err != nil {
+			return totalWritten, err
 		}
+	}
 
-		// If we are supposed to do a word, see if it would wrap.
-		if doWord {
-			totalNextLen := afterWordEndS - lastOutputEndS
-			if w.lineLength+totalNextLen > maxLineLength {
-				doWrap = true
-			}
-		}
+	return totalWritten, nil
+}
 
-		if doWrap {
-			if err := wr("\n"); err != nil {
-				return totalWritten, err
-			}
-			w.lineLength = 0
-			if err := wr(strings.Repeat(" ", indent)); err != nil {
-				return totalWritten, err
-			}
-			w.lineLength += indent
-			word := s[nextWordStartS:afterWordEndS]
-			if err := wr(word); err != nil {
-				return totalWritten, err
-			}
-			w.lineLength += len(word)
-		}
+func (w *wrapWriter) outputWidth(s string) int {
+	n := 0
+	for _, c := range s {
+		n += charWidth(c)
+	}
+	return n
+}
 
-		if didEndWord {
-
-		}
+func charWidth(c rune) int {
+	// TODO(ben): Emoji? Other two-wide Unicode chars? How do people detect that?
+	switch c {
+	case '\t':
+		return 4
+	default:
+		return 1
 	}
 }
 
@@ -312,7 +368,7 @@ func getFlags(args any) []flag {
 				}
 			case "short":
 				f.AllowShort = true
-				assert('a' <= f.Name[0] && f.Name[0] <= 'z')
+				_assert('a' <= f.Name[0] && f.Name[0] <= 'z')
 				if f.Name[0] == 'h' {
 					panic(fmt.Errorf("for arg %s: short flags that start with \"h\" are forbidden because of --help", f.Name))
 				}
