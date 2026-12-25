@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestGetFlags(t *testing.T) {
+func TestPrintUsage(t *testing.T) {
 	type Args struct {
 		Filename          string `flag:"file,positional,required" flaghelp:"The file to read."`
 		Out               string `flag:"out,short" flagdefault:"-" flaghelp:"Where to write the output file. Defaults to stdout."`
@@ -19,5 +19,5 @@ func TestGetFlags(t *testing.T) {
 		Description: "For a number of years work has been proceeding in order to bring perfection to the crudely conceived idea of a machine that would not only supply inverse reactive current for use in unilateral phase detractors, but would also be capable of automatically synchronizing cardinal grammeters.  Such a machine is the \"Turbo-Encabulator.\"",
 		Flags:       getFlags(&args),
 	}
-	cmd.printUsage(os.Stderr, "test")
+	cmd.PrintUsage(os.Stderr, "test")
 }

@@ -34,7 +34,7 @@ type flag struct {
 	desc string // e.g. "-f [FOO], --foo [FOO]"
 }
 
-func (c *command) printUsage(w io.Writer, programName string) {
+func (c *command) PrintUsage(w io.Writer, programName string) {
 	out := wrapwriter.NewWriter(w, maxLineLength)
 	var hasPositional bool
 
@@ -238,6 +238,9 @@ func getFlags(args any) []flag {
 
 	// TODO(ben): Validate required-ness of positional args (presumably only one can be optional
 	// at the end, or something)
+
+	// TODO(ben): Allow arrays of everything (including positional args), and
+	// validate that for positional args this only goes at the end or something
 
 	return flags
 }
