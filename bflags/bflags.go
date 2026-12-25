@@ -10,9 +10,9 @@ import (
 	"github.com/bvisness/ingot/wrapwriter"
 )
 
-const indent = 1
+const descIndent = 1
 const gap = 2
-const maxLineLength = 80
+const maxLineLength = 100
 
 type command struct {
 	Description string
@@ -31,8 +31,7 @@ type flag struct {
 	AllowShort bool
 
 	// updated lazily
-	desc          string // e.g. "-f [FOO], --foo [FOO]"
-	formattedHelp string // Help text with extras and wrapped according to the width of `desc` and `wrapAt`.
+	desc string // e.g. "-f [FOO], --foo [FOO]"
 }
 
 func (c *command) printUsage(w io.Writer, programName string) {
@@ -48,21 +47,11 @@ func (c *command) printUsage(w io.Writer, programName string) {
 	}}
 	flags = append(flags, c.Flags...)
 
-	// Format flag descriptions / help ahead of time
+	// Format flag descriptions ahead of time
 	maxDescWidth := 0
 	for i := range flags {
 		f := &flags[i]
 		f.desc = flagDesc(*f)
-
-		// TODO(ben): Wrap this after computing maxDescWidth across all flags
-		if fieldKind := f.StructField.Type.Kind(); fieldKind != reflect.Bool {
-			f.formattedHelp += "(" + fieldKind.String() + ") "
-		}
-		f.formattedHelp += f.Help
-		if f.Default != "" {
-			f.formattedHelp += " (default: " + f.Default + ")"
-		}
-
 		maxDescWidth = max(maxDescWidth, len(f.desc))
 	}
 
@@ -88,7 +77,7 @@ func (c *command) printUsage(w io.Writer, programName string) {
 	}
 	if hasPositional {
 		out.Write(0, "\n")
-		out.Write(indent, "positional arguments:\n")
+		out.Write(descIndent, "positional arguments:\n")
 		for _, f := range flags {
 			if f.Positional {
 				printFlagHelp(out, f, maxDescWidth)
@@ -96,7 +85,7 @@ func (c *command) printUsage(w io.Writer, programName string) {
 		}
 	}
 	out.Writef(0, "\n")
-	out.Writef(indent, "options:\n")
+	out.Writef(descIndent, "options:\n")
 	for _, f := range flags {
 		if !f.Positional {
 			printFlagHelp(out, f, maxDescWidth)
@@ -108,7 +97,7 @@ func (c *command) printUsage(w io.Writer, programName string) {
 // Gets e.g. "[--foo FOO]".
 func flagUsage(f flag) string {
 	needsValue := f.StructField.Type.Kind() != reflect.Bool
-	nameUpper := strings.ToUpper(f.Name)
+	hint := typeHint(f.StructField.Type.Kind())
 
 	var b strings.Builder
 	if !f.Required {
@@ -126,7 +115,7 @@ func flagUsage(f flag) string {
 		}
 		if needsValue {
 			b.WriteString(" ")
-			b.WriteString(nameUpper)
+			b.WriteString(hint)
 		}
 	}
 	if !f.Required {
@@ -143,7 +132,7 @@ func flagDesc(f flag) string {
 	}
 
 	needsValue := f.StructField.Type.Kind() != reflect.Bool
-	nameUpper := strings.ToUpper(f.Name)
+	hint := typeHint(f.StructField.Type.Kind())
 
 	var b strings.Builder
 	if f.AllowShort {
@@ -151,7 +140,7 @@ func flagDesc(f flag) string {
 		b.WriteByte(f.Name[0])
 		if needsValue {
 			b.WriteString(" ")
-			b.WriteString(nameUpper)
+			b.WriteString(hint)
 		}
 		b.WriteString(", ")
 	}
@@ -159,17 +148,22 @@ func flagDesc(f flag) string {
 	b.WriteString(f.Name)
 	if needsValue {
 		b.WriteString(" ")
-		b.WriteString(nameUpper)
+		b.WriteString(hint)
 	}
 
 	return b.String()
 }
 
 func printFlagHelp(out *wrapwriter.Writer, f flag, maxDescWidth int) {
-	out.Write(indent, f.desc)
-	out.Write(indent, strings.Repeat(" ", maxDescWidth-len(f.desc)+gap))
-	out.Write(indent+maxDescWidth+gap, f.formattedHelp)
-	out.Write(indent, "\n")
+	helpIndent := descIndent + maxDescWidth + gap
+
+	out.Write(descIndent, f.desc)
+	out.PadTo(helpIndent)
+	out.Write(helpIndent, f.Help)
+	if f.Default != "" {
+		out.Writef(helpIndent, " (default: %s)", f.Default)
+	}
+	out.Write(descIndent, "\n")
 }
 
 var reFlagName = regexp.MustCompile(`^[a-z]+(-[a-z]+)*$`)
@@ -246,4 +240,18 @@ func getFlags(args any) []flag {
 	// at the end, or something)
 
 	return flags
+}
+
+func typeHint(kind reflect.Kind) string {
+	switch kind {
+	case reflect.Bool:
+		return "<bool>"
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return "<int>"
+	case reflect.String:
+		return "<str>"
+	default:
+		return "<???>"
+	}
 }

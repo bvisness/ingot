@@ -139,10 +139,11 @@ func (w *Writer) Write(indent int, s string) (n int, err error) {
 
 func (w *Writer) PadTo(col int) (n int, err error) {
 	totalWritten := 0
-	if w.lineLength < col {
+	if col < w.lineLength {
 		return 0, nil
 	}
-	for i := 0; i < col-w.lineLength; i++ {
+	numSpaces := col - w.lineLength
+	for i := 0; i < numSpaces; i++ {
 		n, err := w.Write(0, " ")
 		totalWritten += n
 		if err != nil {
