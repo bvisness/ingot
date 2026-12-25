@@ -166,7 +166,7 @@ func flagDesc(f flag) string {
 func printFlagHelp(out *wrapWriter, f flag, maxDescWidth int) {
 	out.Write(indent, f.desc)
 	out.Write(indent, strings.Repeat(" ", maxDescWidth-len(f.desc)+gap))
-	out.Write(indent+maxDescWidth, f.formattedHelp)
+	out.Write(indent+maxDescWidth+gap, f.formattedHelp)
 	out.Write(indent, "\n")
 }
 
@@ -229,11 +229,9 @@ func (w *wrapWriter) Write(indent int, s string) (n int, err error) {
 		if err := wr("\n"); err != nil {
 			return err
 		}
-		w.lineLength = 0
 		if err := wr(strings.Repeat(" ", indent)); err != nil {
 			return err
 		}
-		w.lineLength += indent
 		return nil
 	}
 
@@ -243,8 +241,16 @@ func (w *wrapWriter) Write(indent int, s string) (n int, err error) {
 	// trigger a wrap. Tabs are always four spaces because otherwise they ruin
 	// everything.
 
+	// TODO(ben): This is really all wrong because we iterate using utf-8 but
+	// then do slices, which don't respect UTF-8. It will work for now as long
+	// as we stick to ASCII but it's really no good at all and we need an
+	// iteration scheme that both gives us codepoints and tracks byte offsets
+	// for slicing. On the plus side, that will make it easier to do the chunking
+	// mentioned in `wr`.
+
 	notYetOutputtedS := 0
 	nextWordStartS := -1
+	inWord := false
 	emitUpTo := func(i int) error {
 		totalNextLen := w.outputWidth(s[notYetOutputtedS:i])
 		if w.lineLength+totalNextLen > w.maxWidth {
@@ -259,17 +265,16 @@ func (w *wrapWriter) Write(indent int, s string) (n int, err error) {
 		notYetOutputtedS = i
 		return nil
 	}
-
-	inWord := false
 	for i, c := range s {
 		switch c {
-		case ' ', '\n':
+		case ' ', '\t', '\n':
 			// If not yet in a word, do nothing. Otherwise, this ends a word, so we
 			// emit it (wrapping if necessary).
 			if inWord {
 				if err := emitUpTo(i); err != nil {
 					return totalWritten, err
 				}
+				inWord = false
 			}
 
 			// And then, if we saw a newline, emit that too, regardless of whether or
@@ -289,10 +294,8 @@ func (w *wrapWriter) Write(indent int, s string) (n int, err error) {
 			inWord = true
 		}
 	}
-	if inWord {
-		if err := emitUpTo(len(s)); err != nil {
-			return totalWritten, err
-		}
+	if err := emitUpTo(len(s)); err != nil {
+		return totalWritten, err
 	}
 
 	return totalWritten, nil
