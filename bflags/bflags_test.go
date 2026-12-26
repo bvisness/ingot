@@ -1,7 +1,6 @@
 package bflags
 
 import (
-	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -19,12 +18,19 @@ func TestCommand(t *testing.T) {
 	}
 	cmd := NewCommand[Args]("For a number of years work has been proceeding in order to bring perfection to the crudely conceived idea of a machine that would not only supply inverse reactive current for use in unilateral phase detractors, but would also be capable of automatically synchronizing cardinal grammeters.  Such a machine is the \"Turbo-Encabulator.\"")
 	t.Run("print usage", func(t *testing.T) {
-		cmd.PrintUsage(os.Stderr, "test")
+		cmd.PrintUsage()
 	})
 	t.Run("parse", func(t *testing.T) {
 		var args Args
 		err := cmd.ParseArgs(&args, []string{"./test", "--frobnication=3", "--n", "10", "./input", "-o", "--/out"})
 		assert.Nil(t, err)
-		t.Logf("%#v", args)
+		assert.Equal(t, Args{
+			Help:              false,
+			Filename:          "./input",
+			Out:               "--/out",
+			Count:             10,
+			FrobnicationIndex: 3,
+			Version:           false,
+		}, args)
 	})
 }

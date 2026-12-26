@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"strconv"
@@ -69,7 +70,7 @@ func (c *Command[Args]) ParseArgs(out *Args, args []string) error {
 		seenFlags[f] = struct{}{}
 		return f, nil
 	}
-	for i := 0; i < len(args); i++ {
+	for i := 1; i < len(args); i++ {
 		arg := args[i]
 
 		// If we are expecting a value for a flag, just read it verbatim.
@@ -207,7 +208,11 @@ func (c *Command[Args]) ParseArgs(out *Args, args []string) error {
 	return nil
 }
 
-func (c *Command[Args]) PrintUsage(w io.Writer, programName string) {
+func (c *Command[Args]) PrintUsage(long bool) {
+	c.PrintUsageRaw(long, os.Stderr, filepath.Base(os.Args[0]))
+}
+
+func (c *Command[Args]) PrintUsageRaw(long bool, w io.Writer, programName string) {
 	out := wrapwriter.NewWriter(w, maxLineLength)
 	var hasPositional bool
 
@@ -219,7 +224,7 @@ func (c *Command[Args]) PrintUsage(w io.Writer, programName string) {
 		maxDescWidth = max(maxDescWidth, len(f.desc))
 	}
 
-	// Emit usage (minus help)
+	// Emit usage
 	const usageIndent = len("usage: ")
 	out.Writef(usageIndent, "usage: %s", programName)
 	for _, f := range c.flags {
@@ -234,6 +239,10 @@ func (c *Command[Args]) PrintUsage(w io.Writer, programName string) {
 		}
 	}
 	out.Write(0, "\n")
+	if !long {
+		return
+	}
+
 	if c.Description != "" {
 		out.Write(0, "\n")
 		out.Write(0, c.Description)
