@@ -21,7 +21,8 @@ func TestCommand(t *testing.T) {
 		cmd.PrintUsage(os.Stderr, "test")
 	})
 	t.Run("parse", func(t *testing.T) {
-		args, err := cmd.ParseArgs([]string{"./test", "--frobnication=3", "--n", "10", "./input", "-o", "--/out"})
+		var args Args
+		err := cmd.ParseArgs(&args, []string{"./test", "--frobnication=3", "--n", "10", "./input", "-o", "--/out"})
 		assert.Nil(t, err)
 		t.Logf("%#v", args)
 	})

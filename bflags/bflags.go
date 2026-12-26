@@ -1,11 +1,13 @@
 package bflags
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/bvisness/ingot/wrapwriter"
@@ -17,27 +19,26 @@ const maxLineLength = 100
 
 type Command[Args any] struct {
 	Description string
-
-	args  Args
-	flags []flag
+	flags       []flag
 }
 
 func NewCommand[Args any](description string) *Command[Args] {
-	c := &Command[Args]{Description: description}
-	c.flags = getFlags(&c.args)
-	return c
+	return &Command[Args]{
+		Description: description,
+		flags:       getFlags(reflect.TypeFor[Args]()),
+	}
 }
 
 // Parses the command using [os.Args].
-func (c *Command[Args]) Parse() (*Args, error) {
-	return c.ParseArgs(os.Args)
+func (c *Command[Args]) Parse(out *Args) error {
+	return c.ParseArgs(out, os.Args)
 }
 
 var reFlagLong = regexp.MustCompile(`^--([a-z][a-z-]*)(=(.*))?$`)
 var reFlagShort = regexp.MustCompile(`^-([a-z]+)$`)
 
 // Parses the command using arbitrary args.
-func (c *Command[Args]) ParseArgs(args []string) (*Args, error) {
+func (c *Command[Args]) ParseArgs(out *Args, args []string) error {
 	validFlags := make(map[string]*flag)
 	for i := range c.flags {
 		f := &c.flags[i]
@@ -75,7 +76,7 @@ func (c *Command[Args]) ParseArgs(args []string) (*Args, error) {
 		if expectValueFor != "" {
 			if arg == "--" || len(args) <= i {
 				f := validFlags[expectValueFor]
-				return nil, fmt.Errorf(`missing value for flag --%s`, f.Name)
+				return fmt.Errorf(`missing value for flag --%s`, f.Name)
 			}
 
 			kvArgs[expectValueFor] = flagValue{
@@ -96,24 +97,24 @@ func (c *Command[Args]) ParseArgs(args []string) (*Args, error) {
 		if strings.HasPrefix(arg, "--") {
 			m := reFlagLong.FindStringSubmatch(arg)
 			if m == nil {
-				return nil, fmt.Errorf(`"%s" is not a valid flag`, arg)
+				return fmt.Errorf(`"%s" is not a valid flag`, arg)
 			}
 			name, equalsAndValue, value := m[1], m[2], m[3]
 
 			f, err := getFlag(name, arg)
 			if err != nil {
-				return nil, err
+				return err
 			}
 
 			if equalsAndValue != "" {
 				if !f.NeedsValue() {
-					return nil, fmt.Errorf(`flag --%s should not have a value`, name)
+					return fmt.Errorf(`flag --%s should not have a value`, name)
 				}
 				kvArgs[name] = flagValue{HasValue: true, Value: value}
 			} else if f.NeedsValue() {
 				expectValueFor = name
 			} else {
-				kvArgs[name] = flagValue{HasValue: false}
+				kvArgs[f.Name] = flagValue{HasValue: false}
 			}
 
 			continue
@@ -123,7 +124,7 @@ func (c *Command[Args]) ParseArgs(args []string) (*Args, error) {
 		if strings.HasPrefix(arg, "-") {
 			m := reFlagShort.FindStringSubmatch(arg)
 			if m == nil {
-				return nil, fmt.Errorf(`"%s" is not a valid flag`, arg)
+				return fmt.Errorf(`"%s" is not a valid flag`, arg)
 			}
 			shorts := m[1]
 
@@ -133,25 +134,25 @@ func (c *Command[Args]) ParseArgs(args []string) (*Args, error) {
 
 				f, err := getFlag(name, "-"+name)
 				if err != nil {
-					return nil, err
+					return err
 				}
 
 				if f.NeedsValue() {
-					return nil, fmt.Errorf(`flag -%s must have a value`, name)
+					return fmt.Errorf(`flag -%s must have a value`, name)
 				}
-				kvArgs[name] = flagValue{HasValue: false}
+				kvArgs[f.Name] = flagValue{HasValue: false}
 			}
 
 			// Then parse the last one.
 			name := shorts[len(shorts)-1:]
 			f, err := getFlag(name, "-"+name)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if f.NeedsValue() {
-				expectValueFor = name
+				expectValueFor = f.Name
 			} else {
-				kvArgs[name] = flagValue{HasValue: false}
+				kvArgs[f.Name] = flagValue{HasValue: false}
 			}
 
 			continue
@@ -162,9 +163,48 @@ func (c *Command[Args]) ParseArgs(args []string) (*Args, error) {
 	}
 
 	// Read from the parsed string values into the destination struct.
-	// TODO
+	var zero Args
+	*out = zero
+	rv := reflect.ValueOf(out).Elem()
+	nextPosArg := 0
+	for _, f := range c.flags {
+		// TODO: Make sure our earlier reflection process rejects nested structs.
+		rf := rv.Field(f.Field.Index[0])
 
-	return &c.args, nil
+		if f.Positional {
+			// For positional args, make sure we have enough and then parse the next.
+			if len(posArgs) <= nextPosArg {
+				return fmt.Errorf("ran out of positional args for flag %s", f.Name)
+			}
+			if err := parseValue(rf, posArgs[nextPosArg]); err != nil {
+				return err
+			}
+			nextPosArg += 1
+		} else {
+			// For flag args, either parse and assign the value if present, or assign
+			// the default / fail depending on whether it was required.
+			if v, ok := kvArgs[f.Name]; ok {
+				_assert(f.NeedsValue() == v.HasValue)
+				if f.NeedsValue() {
+					if err := parseValue(rf, v.Value); err != nil {
+						return err
+					}
+				} else {
+					rf.SetBool(true)
+				}
+			} else {
+				if f.Required {
+					return fmt.Errorf("required flag --%s was not provided", f.Name)
+				} else if f.Default != "" {
+					if err := parseValue(rf, f.Default); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+
+	return nil
 }
 
 func (c *Command[Args]) PrintUsage(w io.Writer, programName string) {
@@ -173,10 +213,10 @@ func (c *Command[Args]) PrintUsage(w io.Writer, programName string) {
 
 	type FakeHelp struct{ V bool }
 	flags := []flag{{
-		Name:        "help",
-		Help:        "Display this help and exit.",
-		StructField: reflect.ValueOf(FakeHelp{}).Type().Field(0),
-		AllowShort:  true,
+		Name:       "help",
+		Help:       "Display this help and exit.",
+		Field:      reflect.TypeFor[FakeHelp]().Field(0),
+		AllowShort: true,
 	}}
 	flags = append(flags, c.flags...)
 
@@ -228,10 +268,9 @@ func (c *Command[Args]) PrintUsage(w io.Writer, programName string) {
 }
 
 type flag struct {
-	Name        string
-	Help        string
-	StructField reflect.StructField
-	Value       reflect.Value
+	Name  string
+	Help  string
+	Field reflect.StructField
 
 	Required   bool
 	Default    string
@@ -243,12 +282,12 @@ type flag struct {
 }
 
 func (f *flag) NeedsValue() bool {
-	return f.StructField.Type.Kind() != reflect.Bool
+	return f.Field.Type.Kind() != reflect.Bool
 }
 
 // Gets e.g. "[--foo FOO]".
 func flagUsage(f flag) string {
-	hint := typeHint(f.StructField.Type.Kind())
+	hint := typeHint(f.Field.Type.Kind())
 
 	var b strings.Builder
 	if !f.Required {
@@ -282,7 +321,7 @@ func flagDesc(f flag) string {
 		return f.Name
 	}
 
-	hint := typeHint(f.StructField.Type.Kind())
+	hint := typeHint(f.Field.Type.Kind())
 
 	var b strings.Builder
 	if f.AllowShort {
@@ -318,16 +357,14 @@ func printFlagHelp(out *wrapwriter.Writer, f flag, maxDescWidth int) {
 
 var reFlagName = regexp.MustCompile(`^[a-z]+(-[a-z]+)*$`)
 
-func getFlags(args any) []flag {
-	rv := reflect.ValueOf(args)
-	rt := rv.Type()
-	if rt.Kind() != reflect.Pointer || rt.Elem().Kind() != reflect.Struct {
-		panic("args must be pointer to struct")
+func getFlags(rt reflect.Type) []flag {
+	if rt.Kind() != reflect.Struct {
+		panic("args must be a struct")
 	}
 
 	var flags []flag
 	var shortFlags [26]bool
-	for field, fieldValue := range rv.Elem().Fields() {
+	for field := range rt.Fields() {
 		flagNameAndOptions := field.Tag.Get("flag")
 		if !field.IsExported() || flagNameAndOptions == "" {
 			continue
@@ -347,10 +384,9 @@ func getFlags(args any) []flag {
 		}
 
 		f := flag{
-			Name:        name,
-			Help:        help,
-			StructField: field,
-			Value:       fieldValue,
+			Name:  name,
+			Help:  help,
+			Field: field,
 
 			Default: deflt,
 		}
@@ -407,4 +443,36 @@ func typeHint(kind reflect.Kind) string {
 	default:
 		return "<???>"
 	}
+}
+
+func parseValue(out reflect.Value, v string) error {
+	switch out.Kind() {
+	case reflect.Bool:
+		panic("should not see bools on this path")
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		n, err := strconv.ParseInt(v, 10, out.Type().Bits())
+		if errors.Is(err, strconv.ErrRange) {
+			return fmt.Errorf("value %s out of range for type %s", v, out.Kind().String())
+		} else if errors.Is(err, strconv.ErrSyntax) {
+			return fmt.Errorf("value \"%s\" is not a valid %s", v, out.Kind().String())
+		} else {
+			_assert(err == nil)
+		}
+		out.SetInt(n)
+	case reflect.Uint, reflect.Uintptr, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		n, err := strconv.ParseUint(v, 10, out.Type().Bits())
+		if errors.Is(err, strconv.ErrRange) {
+			return fmt.Errorf("value %s out of range for type %s", v, out.Kind().String())
+		} else if errors.Is(err, strconv.ErrSyntax) {
+			return fmt.Errorf("value \"%s\" is not a valid %s", v, out.Kind().String())
+		} else {
+			_assert(err == nil)
+		}
+		out.SetUint(n)
+	case reflect.String:
+		out.SetString(v)
+	default:
+		panic(fmt.Errorf("unsupported field type %s", out.Kind()))
+	}
+	return nil
 }
