@@ -3,9 +3,11 @@ package bflags
 import (
 	"os"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
-func TestPrintUsage(t *testing.T) {
+func TestCommand(t *testing.T) {
 	type Args struct {
 		Filename          string `flag:"file,positional,required" flaghelp:"The file to read."`
 		Out               string `flag:"out,short" flagdefault:"-" flaghelp:"Where to write the output file. Defaults to stdout."`
@@ -14,10 +16,13 @@ func TestPrintUsage(t *testing.T) {
 		Version           bool   `flag:"version,short" flaghelp:"Print current version and exit."`
 		notExported       string
 	}
-	var args Args
-	cmd := command{
-		Description: "For a number of years work has been proceeding in order to bring perfection to the crudely conceived idea of a machine that would not only supply inverse reactive current for use in unilateral phase detractors, but would also be capable of automatically synchronizing cardinal grammeters.  Such a machine is the \"Turbo-Encabulator.\"",
-		Flags:       getFlags(&args),
-	}
-	cmd.PrintUsage(os.Stderr, "test")
+	cmd := NewCommand[Args]("For a number of years work has been proceeding in order to bring perfection to the crudely conceived idea of a machine that would not only supply inverse reactive current for use in unilateral phase detractors, but would also be capable of automatically synchronizing cardinal grammeters.  Such a machine is the \"Turbo-Encabulator.\"")
+	t.Run("print usage", func(t *testing.T) {
+		cmd.PrintUsage(os.Stderr, "test")
+	})
+	t.Run("parse", func(t *testing.T) {
+		args, err := cmd.ParseArgs([]string{"./test", "--frobnication=3", "--n", "10", "./input", "-o", "--/out"})
+		assert.Nil(t, err)
+		t.Logf("%#v", args)
+	})
 }

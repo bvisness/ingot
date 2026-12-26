@@ -3,6 +3,7 @@ package bflags
 import (
 	"fmt"
 	"io"
+	"os"
 	"reflect"
 	"regexp"
 	"strings"
@@ -14,27 +15,159 @@ const descIndent = 1
 const gap = 2
 const maxLineLength = 100
 
-type command struct {
+type Command[Args any] struct {
 	Description string
-	Flags       []flag
+
+	args  Args
+	flags []flag
 }
 
-type flag struct {
-	Name        string
-	Help        string
-	StructField reflect.StructField
-	Value       reflect.Value
-
-	Required   bool
-	Default    string
-	Positional bool
-	AllowShort bool
-
-	// updated lazily
-	desc string // e.g. "-f [FOO], --foo [FOO]"
+func NewCommand[Args any](description string) *Command[Args] {
+	c := &Command[Args]{Description: description}
+	c.flags = getFlags(&c.args)
+	return c
 }
 
-func (c *command) PrintUsage(w io.Writer, programName string) {
+// Parses the command using [os.Args].
+func (c *Command[Args]) Parse() (*Args, error) {
+	return c.ParseArgs(os.Args)
+}
+
+var reFlagLong = regexp.MustCompile(`^--([a-z][a-z-]*)(=(.*))?$`)
+var reFlagShort = regexp.MustCompile(`^-([a-z]+)$`)
+
+// Parses the command using arbitrary args.
+func (c *Command[Args]) ParseArgs(args []string) (*Args, error) {
+	validFlags := make(map[string]*flag)
+	for i := range c.flags {
+		f := &c.flags[i]
+		validFlags[f.Name] = f
+		if f.AllowShort {
+			validFlags[f.Name[0:1]] = f
+		}
+	}
+
+	// Parse all positional/flag arguments before validating
+	type flagValue struct {
+		HasValue bool
+		Value    string
+	}
+	kvArgs := make(map[string]flagValue)
+	var posArgs []string
+	seenFlags := make(map[*flag]struct{})
+	positionalOnly := false
+	var expectValueFor string
+	getFlag := func(name, formattedName string) (*flag, error) {
+		f, ok := validFlags[name]
+		if !ok {
+			return nil, fmt.Errorf(`unknown flag %s`, formattedName)
+		}
+		if _, ok := seenFlags[f]; ok {
+			return nil, fmt.Errorf(`more than one occurrence of flag %s`, formattedName)
+		}
+		seenFlags[f] = struct{}{}
+		return f, nil
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+
+		// If we are expecting a value for a flag, just read it verbatim.
+		if expectValueFor != "" {
+			if arg == "--" || len(args) <= i {
+				f := validFlags[expectValueFor]
+				return nil, fmt.Errorf(`missing value for flag --%s`, f.Name)
+			}
+
+			kvArgs[expectValueFor] = flagValue{
+				HasValue: true,
+				Value:    arg,
+			}
+			expectValueFor = ""
+			continue
+		}
+
+		// Treat `--` as a separator indicating only positional args afterward.
+		if !positionalOnly && arg == "--" {
+			positionalOnly = true
+			continue
+		}
+
+		// Parse long flags, e.g. `--foo` or `--bar=baz`.
+		if strings.HasPrefix(arg, "--") {
+			m := reFlagLong.FindStringSubmatch(arg)
+			if m == nil {
+				return nil, fmt.Errorf(`"%s" is not a valid flag`, arg)
+			}
+			name, equalsAndValue, value := m[1], m[2], m[3]
+
+			f, err := getFlag(name, arg)
+			if err != nil {
+				return nil, err
+			}
+
+			if equalsAndValue != "" {
+				if !f.NeedsValue() {
+					return nil, fmt.Errorf(`flag --%s should not have a value`, name)
+				}
+				kvArgs[name] = flagValue{HasValue: true, Value: value}
+			} else if f.NeedsValue() {
+				expectValueFor = name
+			} else {
+				kvArgs[name] = flagValue{HasValue: false}
+			}
+
+			continue
+		}
+
+		// Parse short flags, e.g. `-abc c-value`.
+		if strings.HasPrefix(arg, "-") {
+			m := reFlagShort.FindStringSubmatch(arg)
+			if m == nil {
+				return nil, fmt.Errorf(`"%s" is not a valid flag`, arg)
+			}
+			shorts := m[1]
+
+			// Parse all short flags except the last (which cannot have values).
+			for _, name := range shorts[:len(shorts)-1] {
+				name := string(name)
+
+				f, err := getFlag(name, "-"+name)
+				if err != nil {
+					return nil, err
+				}
+
+				if f.NeedsValue() {
+					return nil, fmt.Errorf(`flag -%s must have a value`, name)
+				}
+				kvArgs[name] = flagValue{HasValue: false}
+			}
+
+			// Then parse the last one.
+			name := shorts[len(shorts)-1:]
+			f, err := getFlag(name, "-"+name)
+			if err != nil {
+				return nil, err
+			}
+			if f.NeedsValue() {
+				expectValueFor = name
+			} else {
+				kvArgs[name] = flagValue{HasValue: false}
+			}
+
+			continue
+		}
+
+		// Parse positional args.
+		posArgs = append(posArgs, arg)
+	}
+
+	// Read from the parsed string values into the destination struct.
+	// TODO
+
+	return &c.args, nil
+}
+
+func (c *Command[Args]) PrintUsage(w io.Writer, programName string) {
 	out := wrapwriter.NewWriter(w, maxLineLength)
 	var hasPositional bool
 
@@ -45,7 +178,7 @@ func (c *command) PrintUsage(w io.Writer, programName string) {
 		StructField: reflect.ValueOf(FakeHelp{}).Type().Field(0),
 		AllowShort:  true,
 	}}
-	flags = append(flags, c.Flags...)
+	flags = append(flags, c.flags...)
 
 	// Format flag descriptions ahead of time
 	maxDescWidth := 0
@@ -94,9 +227,27 @@ func (c *command) PrintUsage(w io.Writer, programName string) {
 	out.Writef(0, "\n")
 }
 
+type flag struct {
+	Name        string
+	Help        string
+	StructField reflect.StructField
+	Value       reflect.Value
+
+	Required   bool
+	Default    string
+	Positional bool
+	AllowShort bool
+
+	// updated lazily
+	desc string // e.g. "-f [FOO], --foo [FOO]"
+}
+
+func (f *flag) NeedsValue() bool {
+	return f.StructField.Type.Kind() != reflect.Bool
+}
+
 // Gets e.g. "[--foo FOO]".
 func flagUsage(f flag) string {
-	needsValue := f.StructField.Type.Kind() != reflect.Bool
 	hint := typeHint(f.StructField.Type.Kind())
 
 	var b strings.Builder
@@ -113,7 +264,7 @@ func flagUsage(f flag) string {
 			b.WriteString("--")
 			b.WriteString(f.Name)
 		}
-		if needsValue {
+		if f.NeedsValue() {
 			b.WriteString(" ")
 			b.WriteString(hint)
 		}
@@ -125,20 +276,19 @@ func flagUsage(f flag) string {
 	return b.String()
 }
 
-// Gets e.g. "-f [FOO], --foo [FOO]".
+// Gets e.g. "-f <int>, --foo <int>".
 func flagDesc(f flag) string {
 	if f.Positional {
 		return f.Name
 	}
 
-	needsValue := f.StructField.Type.Kind() != reflect.Bool
 	hint := typeHint(f.StructField.Type.Kind())
 
 	var b strings.Builder
 	if f.AllowShort {
 		b.WriteString("-")
 		b.WriteByte(f.Name[0])
-		if needsValue {
+		if f.NeedsValue() {
 			b.WriteString(" ")
 			b.WriteString(hint)
 		}
@@ -146,7 +296,7 @@ func flagDesc(f flag) string {
 	}
 	b.WriteString("--")
 	b.WriteString(f.Name)
-	if needsValue {
+	if f.NeedsValue() {
 		b.WriteString(" ")
 		b.WriteString(hint)
 	}
