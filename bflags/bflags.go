@@ -211,19 +211,10 @@ func (c *Command[Args]) PrintUsage(w io.Writer, programName string) {
 	out := wrapwriter.NewWriter(w, maxLineLength)
 	var hasPositional bool
 
-	type FakeHelp struct{ V bool }
-	flags := []flag{{
-		Name:       "help",
-		Help:       "Display this help and exit.",
-		Field:      reflect.TypeFor[FakeHelp]().Field(0),
-		AllowShort: true,
-	}}
-	flags = append(flags, c.flags...)
-
 	// Format flag descriptions ahead of time
 	maxDescWidth := 0
-	for i := range flags {
-		f := &flags[i]
+	for i := range c.flags {
+		f := &c.flags[i]
 		f.desc = flagDesc(*f)
 		maxDescWidth = max(maxDescWidth, len(f.desc))
 	}
@@ -231,12 +222,12 @@ func (c *Command[Args]) PrintUsage(w io.Writer, programName string) {
 	// Emit usage (minus help)
 	const usageIndent = len("usage: ")
 	out.Writef(usageIndent, "usage: %s", programName)
-	for _, f := range flags {
-		if !f.Positional && f.Name != "help" {
+	for _, f := range c.flags {
+		if !f.Positional {
 			out.Writef(usageIndent, " %s", flagUsage(f))
 		}
 	}
-	for _, f := range flags {
+	for _, f := range c.flags {
 		if f.Positional {
 			hasPositional = true
 			out.Writef(usageIndent, " %s", flagUsage(f))
@@ -251,7 +242,7 @@ func (c *Command[Args]) PrintUsage(w io.Writer, programName string) {
 	if hasPositional {
 		out.Write(0, "\n")
 		out.Write(descIndent, "positional arguments:\n")
-		for _, f := range flags {
+		for _, f := range c.flags {
 			if f.Positional {
 				printFlagHelp(out, f, maxDescWidth)
 			}
@@ -259,7 +250,7 @@ func (c *Command[Args]) PrintUsage(w io.Writer, programName string) {
 	}
 	out.Writef(0, "\n")
 	out.Writef(descIndent, "options:\n")
-	for _, f := range flags {
+	for _, f := range c.flags {
 		if !f.Positional {
 			printFlagHelp(out, f, maxDescWidth)
 		}
@@ -379,9 +370,6 @@ func getFlags(rt reflect.Type) []flag {
 		if !reFlagName.MatchString(name) {
 			panic(fmt.Errorf("\"%s\" is not a valid flag name", name))
 		}
-		if name == "help" {
-			panic(fmt.Errorf("for arg %s: the \"help\" flag is reserved", name))
-		}
 
 		f := flag{
 			Name:  name,
@@ -405,9 +393,6 @@ func getFlags(rt reflect.Type) []flag {
 			case "short":
 				f.AllowShort = true
 				_assert('a' <= f.Name[0] && f.Name[0] <= 'z')
-				if f.Name[0] == 'h' {
-					panic(fmt.Errorf("for arg %s: short flags that start with \"h\" are forbidden because of --help", f.Name))
-				}
 				previousShort := &shortFlags[f.Name[0]-'a']
 				if *previousShort {
 					panic(fmt.Errorf("for arg %s: cannot have two short flags that start with \"%c\"", f.Name, f.Name[0]))

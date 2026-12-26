@@ -9,6 +9,7 @@ import (
 
 func TestCommand(t *testing.T) {
 	type Args struct {
+		Help              bool   `flag:"help,short" flaghelp:"Print this help and exit."`
 		Filename          string `flag:"file,positional,required" flaghelp:"The file to read."`
 		Out               string `flag:"out,short" flagdefault:"-" flaghelp:"Where to write the output file. Defaults to stdout."`
 		Count             int    `flag:"n,short"`
