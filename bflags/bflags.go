@@ -18,31 +18,41 @@ const descIndent = 1
 const gap = 2
 const maxLineLength = 100
 
-type Command[Args any] struct {
-	Description string
-	flags       []flag
+type Help struct{}
+type Command string
+
+type ParseOptions struct {
+	OnHelp  func()
+	OnError func(err error)
 }
 
-func NewCommand[Args any](description string) *Command[Args] {
-	return &Command[Args]{
-		Description: description,
-		flags:       getFlags(reflect.TypeFor[Args]()),
-	}
-}
-
-// Parses the command using [os.Args].
-func (c *Command[Args]) Parse(out *Args) error {
-	return c.ParseArgs(out, os.Args)
+// Parses the command using [os.Args]. Help is printed to [os.Stderr] and will
+// exit with code 0. Errors are printed to [os.Stderr] and will exit with code
+// 1.
+func Parse[Args any](out *Args) {
+	ParseEx(out, os.Args, ParseOptions{
+		OnHelp: func() {
+			PrintUsage[Args](true)
+			os.Exit(0)
+		},
+		OnError: func(err error) {
+			fmt.Fprintf(os.Stderr, "ERROR: %s\n", err.Error())
+			os.Exit(1)
+		},
+	})
 }
 
 var reFlagLong = regexp.MustCompile(`^--([a-z][a-z-]*)(=(.*))?$`)
 var reFlagShort = regexp.MustCompile(`^-([a-z]+)$`)
 
-// Parses the command using arbitrary args.
-func (c *Command[Args]) ParseArgs(out *Args, args []string) error {
+var flagsCache = make(map[reflect.Type][]flag)
+
+// Parses arguments without default behaviors.
+func ParseEx[Args any](out *Args, args []string, opts ParseOptions) {
+	flags := getFlags(reflect.TypeFor[Args]())
 	validFlags := make(map[string]*flag)
-	for i := range c.flags {
-		f := &c.flags[i]
+	for i := range flags {
+		f := &flags[i]
 		validFlags[f.Name] = f
 		if f.AllowShort {
 			validFlags[f.Name[0:1]] = f
@@ -77,7 +87,8 @@ func (c *Command[Args]) ParseArgs(out *Args, args []string) error {
 		if expectValueFor != "" {
 			if arg == "--" || len(args) <= i {
 				f := validFlags[expectValueFor]
-				return fmt.Errorf(`missing value for flag --%s`, f.Name)
+				opts.OnError(fmt.Errorf(`missing value for flag --%s`, f.Name))
+				return
 			}
 
 			kvArgs[expectValueFor] = flagValue{
@@ -98,24 +109,33 @@ func (c *Command[Args]) ParseArgs(out *Args, args []string) error {
 		if strings.HasPrefix(arg, "--") {
 			m := reFlagLong.FindStringSubmatch(arg)
 			if m == nil {
-				return fmt.Errorf(`"%s" is not a valid flag`, arg)
+				opts.OnError(fmt.Errorf(`"%s" is not a valid flag`, arg))
+				return
 			}
 			name, equalsAndValue, value := m[1], m[2], m[3]
 
 			f, err := getFlag(name, arg)
 			if err != nil {
-				return err
+				opts.OnError(err)
+				return
 			}
 
 			if equalsAndValue != "" {
 				if !f.NeedsValue() {
-					return fmt.Errorf(`flag --%s should not have a value`, name)
+					opts.OnError(fmt.Errorf(`flag --%s should not have a value`, name))
+					return
 				}
 				kvArgs[name] = flagValue{HasValue: true, Value: value}
 			} else if f.NeedsValue() {
 				expectValueFor = name
 			} else {
 				kvArgs[f.Name] = flagValue{HasValue: false}
+			}
+
+			// Early out if we saw the help flag (so we don't validate anything else).
+			if f.Name == "help" {
+				opts.OnHelp()
+				return
 			}
 
 			continue
@@ -125,7 +145,8 @@ func (c *Command[Args]) ParseArgs(out *Args, args []string) error {
 		if strings.HasPrefix(arg, "-") {
 			m := reFlagShort.FindStringSubmatch(arg)
 			if m == nil {
-				return fmt.Errorf(`"%s" is not a valid flag`, arg)
+				opts.OnError(fmt.Errorf(`"%s" is not a valid flag`, arg))
+				return
 			}
 			shorts := m[1]
 
@@ -135,25 +156,37 @@ func (c *Command[Args]) ParseArgs(out *Args, args []string) error {
 
 				f, err := getFlag(name, "-"+name)
 				if err != nil {
-					return err
+					opts.OnError(err)
+					return
 				}
 
 				if f.NeedsValue() {
-					return fmt.Errorf(`flag -%s must have a value`, name)
+					opts.OnError(fmt.Errorf(`flag -%s must have a value`, name))
+					return
 				}
 				kvArgs[f.Name] = flagValue{HasValue: false}
+				if f.Name == "help" {
+					opts.OnHelp()
+					return
+				}
+
 			}
 
 			// Then parse the last one.
 			name := shorts[len(shorts)-1:]
 			f, err := getFlag(name, "-"+name)
 			if err != nil {
-				return err
+				opts.OnError(err)
+				return
 			}
 			if f.NeedsValue() {
 				expectValueFor = f.Name
 			} else {
 				kvArgs[f.Name] = flagValue{HasValue: false}
+			}
+			if f.Name == "help" {
+				opts.OnHelp()
+				return
 			}
 
 			continue
@@ -168,17 +201,23 @@ func (c *Command[Args]) ParseArgs(out *Args, args []string) error {
 	*out = zero
 	rv := reflect.ValueOf(out).Elem()
 	nextPosArg := 0
-	for _, f := range c.flags {
+	for _, f := range flags {
+		if f.Name == "help" {
+			continue
+		}
+
 		// TODO: Make sure our earlier reflection process rejects nested structs.
-		rf := rv.Field(f.Field.Index[0])
+		rf := rv.Field(f.FieldIndex[0])
 
 		if f.Positional {
 			// For positional args, make sure we have enough and then parse the next.
 			if len(posArgs) <= nextPosArg {
-				return fmt.Errorf("ran out of positional args for flag %s", f.Name)
+				opts.OnError(fmt.Errorf("ran out of positional args for flag \"%s\"", f.Name))
+				return
 			}
 			if err := parseValue(rf, posArgs[nextPosArg]); err != nil {
-				return err
+				opts.OnError(err)
+				return
 			}
 			nextPosArg += 1
 		} else {
@@ -188,38 +227,40 @@ func (c *Command[Args]) ParseArgs(out *Args, args []string) error {
 				_assert(f.NeedsValue() == v.HasValue)
 				if f.NeedsValue() {
 					if err := parseValue(rf, v.Value); err != nil {
-						return err
+						opts.OnError(err)
+						return
 					}
 				} else {
 					rf.SetBool(true)
 				}
 			} else {
 				if f.Required {
-					return fmt.Errorf("required flag --%s was not provided", f.Name)
+					opts.OnError(fmt.Errorf("required flag --%s was not provided", f.Name))
+					return
 				} else if f.Default != "" {
 					if err := parseValue(rf, f.Default); err != nil {
-						return err
+						opts.OnError(err)
+						return
 					}
 				}
 			}
 		}
 	}
-
-	return nil
 }
 
-func (c *Command[Args]) PrintUsage(long bool) {
-	c.PrintUsageRaw(long, os.Stderr, filepath.Base(os.Args[0]))
+func PrintUsage[Args any](long bool) {
+	PrintUsageEx[Args](long, os.Stderr, filepath.Base(os.Args[0]))
 }
 
-func (c *Command[Args]) PrintUsageRaw(long bool, w io.Writer, programName string) {
+func PrintUsageEx[Args any](long bool, w io.Writer, programName string) {
+	flags := getFlags(reflect.TypeFor[Args]())
 	out := wrapwriter.NewWriter(w, maxLineLength)
 	var hasPositional bool
 
 	// Format flag descriptions ahead of time
 	maxDescWidth := 0
-	for i := range c.flags {
-		f := &c.flags[i]
+	for i := range flags {
+		f := &flags[i]
 		f.desc = flagDesc(*f)
 		maxDescWidth = max(maxDescWidth, len(f.desc))
 	}
@@ -227,12 +268,12 @@ func (c *Command[Args]) PrintUsageRaw(long bool, w io.Writer, programName string
 	// Emit usage
 	const usageIndent = len("usage: ")
 	out.Writef(usageIndent, "usage: %s", programName)
-	for _, f := range c.flags {
+	for _, f := range flags {
 		if !f.Positional {
 			out.Writef(usageIndent, " %s", flagUsage(f))
 		}
 	}
-	for _, f := range c.flags {
+	for _, f := range flags {
 		if f.Positional {
 			hasPositional = true
 			out.Writef(usageIndent, " %s", flagUsage(f))
@@ -243,15 +284,16 @@ func (c *Command[Args]) PrintUsageRaw(long bool, w io.Writer, programName string
 		return
 	}
 
-	if c.Description != "" {
-		out.Write(0, "\n")
-		out.Write(0, c.Description)
-		out.Write(0, "\n")
-	}
+	// TODO: Description from bflags.Help
+	// if c.Description != "" {
+	// 	out.Write(0, "\n")
+	// 	out.Write(0, c.Description)
+	// 	out.Write(0, "\n")
+	// }
 	if hasPositional {
 		out.Write(0, "\n")
 		out.Write(descIndent, "positional arguments:\n")
-		for _, f := range c.flags {
+		for _, f := range flags {
 			if f.Positional {
 				printFlagHelp(out, f, maxDescWidth)
 			}
@@ -259,7 +301,7 @@ func (c *Command[Args]) PrintUsageRaw(long bool, w io.Writer, programName string
 	}
 	out.Writef(0, "\n")
 	out.Writef(descIndent, "options:\n")
-	for _, f := range c.flags {
+	for _, f := range flags {
 		if !f.Positional {
 			printFlagHelp(out, f, maxDescWidth)
 		}
@@ -268,9 +310,10 @@ func (c *Command[Args]) PrintUsageRaw(long bool, w io.Writer, programName string
 }
 
 type flag struct {
-	Name  string
-	Help  string
-	Field reflect.StructField
+	Name       string
+	Help       string
+	Type       reflect.Type
+	FieldIndex []int
 
 	Required   bool
 	Default    string
@@ -282,12 +325,12 @@ type flag struct {
 }
 
 func (f *flag) NeedsValue() bool {
-	return f.Field.Type.Kind() != reflect.Bool
+	return f.Type.Kind() != reflect.Bool
 }
 
 // Gets e.g. "[--foo FOO]".
 func flagUsage(f flag) string {
-	hint := typeHint(f.Field.Type.Kind())
+	hint := typeHint(f.Type.Kind())
 
 	var b strings.Builder
 	if !f.Required {
@@ -321,7 +364,7 @@ func flagDesc(f flag) string {
 		return f.Name
 	}
 
-	hint := typeHint(f.Field.Type.Kind())
+	hint := typeHint(f.Type.Kind())
 
 	var b strings.Builder
 	if f.AllowShort {
@@ -362,8 +405,22 @@ func getFlags(rt reflect.Type) []flag {
 		panic("args must be a struct")
 	}
 
+	if cached, ok := flagsCache[rt]; ok {
+		return cached
+	}
+
 	var flags []flag
 	var shortFlags [26]bool
+
+	flags = append(flags, flag{
+		Name: "help",
+		Help: "Print this help and exit.",
+		Type: reflect.TypeFor[bool](),
+		// No field index, because this field is fake.
+
+		AllowShort: true,
+	})
+
 	for field := range rt.Fields() {
 		flagNameAndOptions := field.Tag.Get("flag")
 		if !field.IsExported() || flagNameAndOptions == "" {
@@ -379,11 +436,15 @@ func getFlags(rt reflect.Type) []flag {
 		if !reFlagName.MatchString(name) {
 			panic(fmt.Errorf("\"%s\" is not a valid flag name", name))
 		}
+		if name == "help" {
+			panic(fmt.Errorf("for arg %s: the \"help\" flag is reserved", name))
+		}
 
 		f := flag{
-			Name:  name,
-			Help:  help,
-			Field: field,
+			Name:       name,
+			Help:       help,
+			Type:       field.Type,
+			FieldIndex: field.Index,
 
 			Default: deflt,
 		}
@@ -402,6 +463,9 @@ func getFlags(rt reflect.Type) []flag {
 			case "short":
 				f.AllowShort = true
 				_assert('a' <= f.Name[0] && f.Name[0] <= 'z')
+				if f.Name[0] == 'h' {
+					panic(fmt.Errorf("for arg %s: short flags that start with \"h\" are reserved for --help", f.Name))
+				}
 				previousShort := &shortFlags[f.Name[0]-'a']
 				if *previousShort {
 					panic(fmt.Errorf("for arg %s: cannot have two short flags that start with \"%c\"", f.Name, f.Name[0]))
@@ -422,7 +486,8 @@ func getFlags(rt reflect.Type) []flag {
 	// TODO(ben): Allow arrays of everything (including positional args), and
 	// validate that for positional args this only goes at the end or something
 
-	return flags
+	flagsCache[rt] = flags
+	return flagsCache[rt]
 }
 
 func typeHint(kind reflect.Kind) string {
