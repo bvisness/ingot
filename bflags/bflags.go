@@ -45,14 +45,14 @@ func Parse[Args any](out *Args) {
 var reFlagLong = regexp.MustCompile(`^--([a-z][a-z-]*)(=(.*))?$`)
 var reFlagShort = regexp.MustCompile(`^-([a-z]+)$`)
 
-var flagsCache = make(map[reflect.Type][]flag)
+var commandCache = make(map[reflect.Type]*parsedCommand)
 
 // Parses arguments without default behaviors.
 func ParseEx[Args any](out *Args, args []string, opts ParseOptions) {
-	flags := getFlags(reflect.TypeFor[Args]())
+	cmd := getCommand(reflect.TypeFor[Args]())
 	validFlags := make(map[string]*flag)
-	for i := range flags {
-		f := &flags[i]
+	for i := range cmd.Flags {
+		f := &cmd.Flags[i]
 		validFlags[f.Name] = f
 		if f.AllowShort {
 			validFlags[f.Name[0:1]] = f
@@ -201,7 +201,7 @@ func ParseEx[Args any](out *Args, args []string, opts ParseOptions) {
 	*out = zero
 	rv := reflect.ValueOf(out).Elem()
 	nextPosArg := 0
-	for _, f := range flags {
+	for _, f := range cmd.Flags {
 		if f.Name == "help" {
 			continue
 		}
@@ -253,27 +253,25 @@ func PrintUsage[Args any](long bool) {
 }
 
 func PrintUsageEx[Args any](long bool, w io.Writer, programName string) {
-	flags := getFlags(reflect.TypeFor[Args]())
+	cmd := getCommand(reflect.TypeFor[Args]())
 	out := wrapwriter.NewWriter(w, maxLineLength)
 	var hasPositional bool
 
-	// Format flag descriptions ahead of time
+	// Get maximum flag desc width for later formatting.
 	maxDescWidth := 0
-	for i := range flags {
-		f := &flags[i]
-		f.desc = flagDesc(*f)
-		maxDescWidth = max(maxDescWidth, len(f.desc))
+	for _, f := range cmd.Flags {
+		maxDescWidth = max(maxDescWidth, len(f.Desc))
 	}
 
 	// Emit usage
 	const usageIndent = len("usage: ")
 	out.Writef(usageIndent, "usage: %s", programName)
-	for _, f := range flags {
+	for _, f := range cmd.Flags {
 		if !f.Positional {
 			out.Writef(usageIndent, " %s", flagUsage(f))
 		}
 	}
-	for _, f := range flags {
+	for _, f := range cmd.Flags {
 		if f.Positional {
 			hasPositional = true
 			out.Writef(usageIndent, " %s", flagUsage(f))
@@ -284,16 +282,15 @@ func PrintUsageEx[Args any](long bool, w io.Writer, programName string) {
 		return
 	}
 
-	// TODO: Description from bflags.Help
-	// if c.Description != "" {
-	// 	out.Write(0, "\n")
-	// 	out.Write(0, c.Description)
-	// 	out.Write(0, "\n")
-	// }
+	if cmd.Description != "" {
+		out.Write(0, "\n")
+		out.Write(0, cmd.Description)
+		out.Write(0, "\n")
+	}
 	if hasPositional {
 		out.Write(0, "\n")
 		out.Write(descIndent, "positional arguments:\n")
-		for _, f := range flags {
+		for _, f := range cmd.Flags {
 			if f.Positional {
 				printFlagHelp(out, f, maxDescWidth)
 			}
@@ -301,7 +298,7 @@ func PrintUsageEx[Args any](long bool, w io.Writer, programName string) {
 	}
 	out.Writef(0, "\n")
 	out.Writef(descIndent, "options:\n")
-	for _, f := range flags {
+	for _, f := range cmd.Flags {
 		if !f.Positional {
 			printFlagHelp(out, f, maxDescWidth)
 		}
@@ -309,9 +306,18 @@ func PrintUsageEx[Args any](long bool, w io.Writer, programName string) {
 	out.Writef(0, "\n")
 }
 
+type parsedCommand struct {
+	Name        string // if empty, argv[0]
+	Description string // from a [Help] field
+	Flags       []flag
+
+	Parent *parsedCommand
+}
+
 type flag struct {
 	Name       string
 	Help       string
+	Desc       string // e.g. "-f [FOO], --foo [FOO]"
 	Type       reflect.Type
 	FieldIndex []int
 
@@ -319,9 +325,6 @@ type flag struct {
 	Default    string
 	Positional bool
 	AllowShort bool
-
-	// updated lazily
-	desc string // e.g. "-f [FOO], --foo [FOO]"
 }
 
 func (f *flag) NeedsValue() bool {
@@ -389,7 +392,7 @@ func flagDesc(f flag) string {
 func printFlagHelp(out *wrapwriter.Writer, f flag, maxDescWidth int) {
 	helpIndent := descIndent + maxDescWidth + gap
 
-	out.Write(descIndent, f.desc)
+	out.Write(descIndent, f.Desc)
 	out.PadTo(helpIndent)
 	out.Write(helpIndent, f.Help)
 	if f.Default != "" {
@@ -400,19 +403,19 @@ func printFlagHelp(out *wrapwriter.Writer, f flag, maxDescWidth int) {
 
 var reFlagName = regexp.MustCompile(`^[a-z]+(-[a-z]+)*$`)
 
-func getFlags(rt reflect.Type) []flag {
+func getCommand(rt reflect.Type) *parsedCommand {
 	if rt.Kind() != reflect.Struct {
 		panic("args must be a struct")
 	}
 
-	if cached, ok := flagsCache[rt]; ok {
+	if cached, ok := commandCache[rt]; ok {
 		return cached
 	}
 
-	var flags []flag
+	var cmd parsedCommand
 	var shortFlags [26]bool
 
-	flags = append(flags, flag{
+	cmd.Flags = append(cmd.Flags, flag{
 		Name: "help",
 		Help: "Print this help and exit.",
 		Type: reflect.TypeFor[bool](),
@@ -423,11 +426,19 @@ func getFlags(rt reflect.Type) []flag {
 
 	for field := range rt.Fields() {
 		flagNameAndOptions := field.Tag.Get("flag")
+		help := field.Tag.Get("flaghelp")
+		deflt := field.Tag.Get("flagdefault")
+
+		// Check for command-level help first.
+		if field.Type == reflect.TypeFor[Help]() {
+			cmd.Description = help
+			continue
+		}
+
+		// Otherwise, skip private or non-flag fields.
 		if !field.IsExported() || flagNameAndOptions == "" {
 			continue
 		}
-		help := field.Tag.Get("flaghelp")
-		deflt := field.Tag.Get("flagdefault")
 
 		split := strings.Split(flagNameAndOptions, ",")
 		name := split[0]
@@ -477,7 +488,12 @@ func getFlags(rt reflect.Type) []flag {
 		if f.Positional && f.AllowShort {
 			panic(fmt.Errorf("for arg %s: `short` is not compatible with `positional`", f.Name))
 		}
-		flags = append(flags, f)
+		cmd.Flags = append(cmd.Flags, f)
+	}
+
+	// Update flag descriptions.
+	for i := range cmd.Flags {
+		cmd.Flags[i].Desc = flagDesc(cmd.Flags[i])
 	}
 
 	// TODO(ben): Validate required-ness of positional args (presumably only one can be optional
@@ -486,8 +502,8 @@ func getFlags(rt reflect.Type) []flag {
 	// TODO(ben): Allow arrays of everything (including positional args), and
 	// validate that for positional args this only goes at the end or something
 
-	flagsCache[rt] = flags
-	return flagsCache[rt]
+	commandCache[rt] = &cmd
+	return &cmd
 }
 
 func typeHint(kind reflect.Kind) string {
