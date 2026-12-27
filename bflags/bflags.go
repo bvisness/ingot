@@ -49,7 +49,7 @@ var commandCache = make(map[reflect.Type]*parsedCommand)
 
 // Parses arguments without default behaviors.
 func ParseEx[Args any](out *Args, args []string, opts ParseOptions) {
-	cmd := getCommand(reflect.TypeFor[Args]())
+	cmd := getCommand(reflect.TypeFor[Args](), "", nil)
 	validFlags := make(map[string]*flag)
 	for i := range cmd.Flags {
 		f := &cmd.Flags[i]
@@ -253,27 +253,32 @@ func PrintUsage[Args any](long bool) {
 }
 
 func PrintUsageEx[Args any](long bool, w io.Writer, programName string) {
-	cmd := getCommand(reflect.TypeFor[Args]())
+	cmd := getCommand(reflect.TypeFor[Args](), "", nil)
 	out := wrapwriter.NewWriter(w, maxLineLength)
-	var hasPositional bool
+	var hasPositional, hasSubcommands bool
 
 	// Get maximum flag desc width for later formatting.
 	maxDescWidth := 0
 	for _, f := range cmd.Flags {
 		maxDescWidth = max(maxDescWidth, len(f.Desc))
+		if f.Positional {
+			hasPositional = true
+		}
+		if f.Command {
+			hasSubcommands = true
+		}
 	}
 
 	// Emit usage
 	const usageIndent = len("usage: ")
 	out.Writef(usageIndent, "usage: %s", programName)
 	for _, f := range cmd.Flags {
-		if !f.Positional {
+		if !f.Positional && !f.Command {
 			out.Writef(usageIndent, " %s", flagUsage(f))
 		}
 	}
 	for _, f := range cmd.Flags {
 		if f.Positional {
-			hasPositional = true
 			out.Writef(usageIndent, " %s", flagUsage(f))
 		}
 	}
@@ -287,6 +292,15 @@ func PrintUsageEx[Args any](long bool, w io.Writer, programName string) {
 		out.Write(0, cmd.Description)
 		out.Write(0, "\n")
 	}
+	if hasSubcommands {
+		out.Write(0, "\n")
+		out.Write(descIndent, "commands:\n")
+		for _, f := range cmd.Flags {
+			if f.Command {
+				printFlagHelp(out, f, maxDescWidth)
+			}
+		}
+	}
 	if hasPositional {
 		out.Write(0, "\n")
 		out.Write(descIndent, "positional arguments:\n")
@@ -299,7 +313,7 @@ func PrintUsageEx[Args any](long bool, w io.Writer, programName string) {
 	out.Writef(0, "\n")
 	out.Writef(descIndent, "options:\n")
 	for _, f := range cmd.Flags {
-		if !f.Positional {
+		if !f.Positional && !f.Command {
 			printFlagHelp(out, f, maxDescWidth)
 		}
 	}
@@ -324,6 +338,7 @@ type flag struct {
 	Required   bool
 	Default    string
 	Positional bool
+	Command    bool // Indicates that this field is the args struct for a sub-command.
 	AllowShort bool
 }
 
@@ -331,15 +346,21 @@ func (f *flag) NeedsValue() bool {
 	return f.Type.Kind() != reflect.Bool
 }
 
+func (f *flag) IsCommandDiscriminator() bool {
+	return f.Type == reflect.TypeFor[Command]()
+}
+
 // Gets e.g. "[--foo FOO]".
 func flagUsage(f flag) string {
+	_assert(!f.Command)
+
 	hint := typeHint(f.Type.Kind())
 
 	var b strings.Builder
 	if !f.Required {
 		b.WriteString("[")
 	}
-	if f.Positional {
+	if f.Positional || f.IsCommandDiscriminator() {
 		b.WriteString(f.Name)
 	} else {
 		if f.AllowShort {
@@ -363,7 +384,7 @@ func flagUsage(f flag) string {
 
 // Gets e.g. "-f <int>, --foo <int>".
 func flagDesc(f flag) string {
-	if f.Positional {
+	if f.Positional || f.Command || f.IsCommandDiscriminator() {
 		return f.Name
 	}
 
@@ -403,7 +424,7 @@ func printFlagHelp(out *wrapwriter.Writer, f flag, maxDescWidth int) {
 
 var reFlagName = regexp.MustCompile(`^[a-z]+(-[a-z]+)*$`)
 
-func getCommand(rt reflect.Type) *parsedCommand {
+func getCommand(rt reflect.Type, name string, parent *parsedCommand) *parsedCommand {
 	if rt.Kind() != reflect.Struct {
 		panic("args must be a struct")
 	}
@@ -412,7 +433,10 @@ func getCommand(rt reflect.Type) *parsedCommand {
 		return cached
 	}
 
-	var cmd parsedCommand
+	cmd := &parsedCommand{
+		Name:   name,
+		Parent: parent,
+	}
 	var shortFlags [26]bool
 
 	cmd.Flags = append(cmd.Flags, flag{
@@ -424,6 +448,7 @@ func getCommand(rt reflect.Type) *parsedCommand {
 		AllowShort: true,
 	})
 
+	hasSubcommands := false
 	for field := range rt.Fields() {
 		flagNameAndOptions := field.Tag.Get("flag")
 		help := field.Tag.Get("flaghelp")
@@ -459,36 +484,68 @@ func getCommand(rt reflect.Type) *parsedCommand {
 
 			Default: deflt,
 		}
-		for _, opt := range opts {
-			switch opt {
-			case "required":
-				f.Required = true
-				if f.Default != "" {
-					panic(fmt.Errorf("for arg %s: required arguments cannot have a default value", f.Name))
-				}
-			case "positional":
-				f.Positional = true
-				if field.Type.Kind() == reflect.Bool {
-					panic(fmt.Errorf("for arg %s: positional arguments cannot be boolean", f.Name))
-				}
-			case "short":
-				f.AllowShort = true
-				_assert('a' <= f.Name[0] && f.Name[0] <= 'z')
-				if f.Name[0] == 'h' {
-					panic(fmt.Errorf("for arg %s: short flags that start with \"h\" are reserved for --help", f.Name))
-				}
-				previousShort := &shortFlags[f.Name[0]-'a']
-				if *previousShort {
-					panic(fmt.Errorf("for arg %s: cannot have two short flags that start with \"%c\"", f.Name, f.Name[0]))
-				}
-				*previousShort = true
+		if field.Type == reflect.TypeFor[Command]() {
+			if len(cmd.Flags) > 1 {
+				panic(fmt.Errorf("flag of type Command must come before all other flags"))
 			}
-		}
+			if deflt != "" {
+				panic(fmt.Errorf("flag of type Command cannot have a default value"))
+			}
+			if len(opts) > 0 {
+				panic(fmt.Errorf("flag of type Command cannot have extra options"))
+			}
+			if help == "" {
+				help = "Which sub-command to run."
+			}
+			cmd.Flags = append(cmd.Flags, flag{
+				Name:       name,
+				Help:       help,
+				Type:       field.Type,
+				FieldIndex: field.Index,
 
-		if f.Positional && f.AllowShort {
-			panic(fmt.Errorf("for arg %s: `short` is not compatible with `positional`", f.Name))
+				Required: true,
+			})
+			hasSubcommands = true
+		} else {
+			for _, opt := range opts {
+				switch opt {
+				case "required":
+					f.Required = true
+					if f.Default != "" {
+						panic(fmt.Errorf("for arg %s: required arguments cannot have a default value", f.Name))
+					}
+				case "positional":
+					f.Positional = true
+					if field.Type.Kind() == reflect.Bool {
+						panic(fmt.Errorf("for arg %s: positional arguments cannot be boolean", f.Name))
+					}
+				case "command":
+					f.Command = true
+					if len(opts) > 1 {
+						panic(fmt.Errorf("for arg %s: sub-command arguments cannot have any options besides \"command\"", f.Name))
+					}
+					if !hasSubcommands {
+						panic(fmt.Errorf("for arg %s: sub-command arguments are not allowed unless you have a discriminator field of type Command", f.Name))
+					}
+				case "short":
+					f.AllowShort = true
+					_assert('a' <= f.Name[0] && f.Name[0] <= 'z')
+					if f.Name[0] == 'h' {
+						panic(fmt.Errorf("for arg %s: short flags that start with \"h\" are reserved for --help", f.Name))
+					}
+					previousShort := &shortFlags[f.Name[0]-'a']
+					if *previousShort {
+						panic(fmt.Errorf("for arg %s: cannot have two short flags that start with \"%c\"", f.Name, f.Name[0]))
+					}
+					*previousShort = true
+				}
+			}
+
+			if f.Positional && f.AllowShort {
+				panic(fmt.Errorf("for arg %s: `short` is not compatible with `positional`", f.Name))
+			}
+			cmd.Flags = append(cmd.Flags, f)
 		}
-		cmd.Flags = append(cmd.Flags, f)
 	}
 
 	// Update flag descriptions.
@@ -502,8 +559,8 @@ func getCommand(rt reflect.Type) *parsedCommand {
 	// TODO(ben): Allow arrays of everything (including positional args), and
 	// validate that for positional args this only goes at the end or something
 
-	commandCache[rt] = &cmd
-	return &cmd
+	commandCache[rt] = cmd
+	return cmd
 }
 
 func typeHint(kind reflect.Kind) string {

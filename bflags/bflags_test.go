@@ -6,7 +6,7 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestCommand(t *testing.T) {
+func TestParse(t *testing.T) {
 	type Args struct {
 		_ Help `flaghelp:"For a number of years work has been proceeding in order to bring perfection to the crudely conceived idea of a machine that would not only supply inverse reactive current for use in unilateral phase detractors, but would also be capable of automatically synchronizing cardinal grammeters.  Such a machine is the \"Turbo-Encabulator.\""`
 
@@ -18,7 +18,9 @@ func TestCommand(t *testing.T) {
 		notExported       string
 	}
 	t.Run("print usage", func(t *testing.T) {
+		t.Log("Short:")
 		PrintUsage[Args](false)
+		t.Log("Long:")
 		PrintUsage[Args](true)
 	})
 	t.Run("parse", func(t *testing.T) {
@@ -36,5 +38,19 @@ func TestCommand(t *testing.T) {
 			FrobnicationIndex: 3,
 			Version:           false,
 		}, args)
+	})
+	t.Run("subcommands", func(t *testing.T) {
+		type Args struct {
+			_       Help    `flaghelp:"Wow, sure are a lot of commands in here"`
+			Command Command `flag:"command"`
+
+			Read struct {
+				Inputs []string `flag:"input,positional"`
+			} `flag:"read,command" flaghelp:"Read and pre-fabulate files."`
+			Write struct {
+				Outputs []string `flag:"output,positional"`
+			} `flag:"write,command" flaghelp:"Write encabulated files."`
+		}
+		PrintUsage[Args](true)
 	})
 }
