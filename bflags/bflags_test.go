@@ -17,17 +17,18 @@ func TestParse(t *testing.T) {
 		Version           bool   `flag:"version,short" flaghelp:"Print current version and exit."`
 		notExported       string
 	}
+	cmd := NewCommandFor[Args]()
 	t.Run("print usage", func(t *testing.T) {
 		t.Log("Short:")
-		PrintUsage[Args](false)
+		cmd.PrintUsage(false)
 		t.Log("Long:")
-		PrintUsage[Args](true)
+		cmd.PrintUsage(true)
 	})
 	t.Run("parse", func(t *testing.T) {
 		var args Args
 		ParseEx(&args, []string{"./test", "--frobnication=3", "--n", "10", "./input", "-o", "--/out"}, ParseOptions{
-			OnHelp: func() {},
-			OnError: func(err error) {
+			OnHelp: func(cmd *Command) {},
+			OnError: func(cmd *Command, err error) {
 				panic(err)
 			},
 		})
@@ -41,8 +42,8 @@ func TestParse(t *testing.T) {
 	})
 	t.Run("subcommands", func(t *testing.T) {
 		type Args struct {
-			_       Help    `flaghelp:"Wow, sure are a lot of commands in here"`
-			Command Command `flag:"command"`
+			_       Help       `flaghelp:"Wow, sure are a lot of commands in here"`
+			Command Subcommand `flag:"command"`
 
 			Read struct {
 				Inputs []string `flag:"input,positional"`
@@ -51,6 +52,7 @@ func TestParse(t *testing.T) {
 				Outputs []string `flag:"output,positional"`
 			} `flag:"write,command" flaghelp:"Write encabulated files."`
 		}
-		PrintUsage[Args](true)
+		cmd := NewCommandFor[Args]()
+		cmd.PrintUsage(true)
 	})
 }

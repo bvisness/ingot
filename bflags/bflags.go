@@ -19,40 +19,53 @@ const gap = 2
 const maxLineLength = 100
 
 type Help struct{}
-type Command string
+type Subcommand string
+
+var reFlagName = regexp.MustCompile(`^[a-z]+(-[a-z]+)*$`)
+var reFlagLong = regexp.MustCompile(`^--([a-z][a-z-]*)(=(.*))?$`)
+var reFlagShort = regexp.MustCompile(`^-([a-z]+)$`)
+
+var commandCache = make(map[reflect.Type]*Command)
 
 type ParseOptions struct {
-	OnHelp  func()
-	OnError func(err error)
+	OnHelp  func(cmd *Command)
+	OnError func(cmd *Command, err error)
+}
+
+func Parse[Args any](out *Args) {
+	NewCommandFor[Args]().Parse(out)
+}
+
+func ParseEx[Args any](out *Args, args []string, opts ParseOptions) {
+	NewCommandFor[Args]().ParseEx(out, args, opts)
 }
 
 // Parses the command using [os.Args]. Help is printed to [os.Stderr] and will
 // exit with code 0. Errors are printed to [os.Stderr] and will exit with code
 // 1.
-func Parse[Args any](out *Args) {
-	ParseEx(out, os.Args, ParseOptions{
-		OnHelp: func() {
-			PrintUsage[Args](true)
+func (cmd *Command) Parse(out any) {
+	cmd.ParseEx(out, os.Args, ParseOptions{
+		OnHelp: func(cmd *Command) {
+			cmd.PrintUsage(true)
 			os.Exit(0)
 		},
-		OnError: func(err error) {
+		OnError: func(cmd *Command, err error) {
 			fmt.Fprintf(os.Stderr, "ERROR: %s\n", err.Error())
 			os.Exit(1)
 		},
 	})
 }
 
-var reFlagLong = regexp.MustCompile(`^--([a-z][a-z-]*)(=(.*))?$`)
-var reFlagShort = regexp.MustCompile(`^-([a-z]+)$`)
-
-var commandCache = make(map[reflect.Type]*parsedCommand)
-
 // Parses arguments without default behaviors.
-func ParseEx[Args any](out *Args, args []string, opts ParseOptions) {
-	cmd := getCommand(reflect.TypeFor[Args](), "", nil)
+func (cmd *Command) ParseEx(out any, args []string, opts ParseOptions) {
+	o := reflect.ValueOf(out)
+	if o.Type().Kind() != reflect.Pointer || o.Type().Elem() != cmd.ArgsType {
+		panic(fmt.Errorf("out value must be a pointer to the command's args type %s", cmd.ArgsType.String()))
+	}
+
 	validFlags := make(map[string]*flag)
-	for i := range cmd.Flags {
-		f := &cmd.Flags[i]
+	for i := range cmd.flags {
+		f := &cmd.flags[i]
 		validFlags[f.Name] = f
 		if f.AllowShort {
 			validFlags[f.Name[0:1]] = f
@@ -87,7 +100,7 @@ func ParseEx[Args any](out *Args, args []string, opts ParseOptions) {
 		if expectValueFor != "" {
 			if arg == "--" || len(args) <= i {
 				f := validFlags[expectValueFor]
-				opts.OnError(fmt.Errorf(`missing value for flag --%s`, f.Name))
+				opts.OnError(cmd, fmt.Errorf(`missing value for flag --%s`, f.Name))
 				return
 			}
 
@@ -109,20 +122,20 @@ func ParseEx[Args any](out *Args, args []string, opts ParseOptions) {
 		if strings.HasPrefix(arg, "--") {
 			m := reFlagLong.FindStringSubmatch(arg)
 			if m == nil {
-				opts.OnError(fmt.Errorf(`"%s" is not a valid flag`, arg))
+				opts.OnError(cmd, fmt.Errorf(`"%s" is not a valid flag`, arg))
 				return
 			}
 			name, equalsAndValue, value := m[1], m[2], m[3]
 
 			f, err := getFlag(name, arg)
 			if err != nil {
-				opts.OnError(err)
+				opts.OnError(cmd, err)
 				return
 			}
 
 			if equalsAndValue != "" {
 				if !f.NeedsValue() {
-					opts.OnError(fmt.Errorf(`flag --%s should not have a value`, name))
+					opts.OnError(cmd, fmt.Errorf(`flag --%s should not have a value`, name))
 					return
 				}
 				kvArgs[name] = flagValue{HasValue: true, Value: value}
@@ -134,7 +147,7 @@ func ParseEx[Args any](out *Args, args []string, opts ParseOptions) {
 
 			// Early out if we saw the help flag (so we don't validate anything else).
 			if f.Name == "help" {
-				opts.OnHelp()
+				opts.OnHelp(cmd)
 				return
 			}
 
@@ -145,7 +158,7 @@ func ParseEx[Args any](out *Args, args []string, opts ParseOptions) {
 		if strings.HasPrefix(arg, "-") {
 			m := reFlagShort.FindStringSubmatch(arg)
 			if m == nil {
-				opts.OnError(fmt.Errorf(`"%s" is not a valid flag`, arg))
+				opts.OnError(cmd, fmt.Errorf(`"%s" is not a valid flag`, arg))
 				return
 			}
 			shorts := m[1]
@@ -156,17 +169,17 @@ func ParseEx[Args any](out *Args, args []string, opts ParseOptions) {
 
 				f, err := getFlag(name, "-"+name)
 				if err != nil {
-					opts.OnError(err)
+					opts.OnError(cmd, err)
 					return
 				}
 
 				if f.NeedsValue() {
-					opts.OnError(fmt.Errorf(`flag -%s must have a value`, name))
+					opts.OnError(cmd, fmt.Errorf(`flag -%s must have a value`, name))
 					return
 				}
 				kvArgs[f.Name] = flagValue{HasValue: false}
 				if f.Name == "help" {
-					opts.OnHelp()
+					opts.OnHelp(cmd)
 					return
 				}
 
@@ -176,7 +189,7 @@ func ParseEx[Args any](out *Args, args []string, opts ParseOptions) {
 			name := shorts[len(shorts)-1:]
 			f, err := getFlag(name, "-"+name)
 			if err != nil {
-				opts.OnError(err)
+				opts.OnError(cmd, err)
 				return
 			}
 			if f.NeedsValue() {
@@ -185,7 +198,7 @@ func ParseEx[Args any](out *Args, args []string, opts ParseOptions) {
 				kvArgs[f.Name] = flagValue{HasValue: false}
 			}
 			if f.Name == "help" {
-				opts.OnHelp()
+				opts.OnHelp(cmd)
 				return
 			}
 
@@ -197,11 +210,10 @@ func ParseEx[Args any](out *Args, args []string, opts ParseOptions) {
 	}
 
 	// Read from the parsed string values into the destination struct.
-	var zero Args
-	*out = zero
-	rv := reflect.ValueOf(out).Elem()
+	rv := o.Elem()
+	rv.SetZero()
 	nextPosArg := 0
-	for _, f := range cmd.Flags {
+	for _, f := range cmd.flags {
 		if f.Name == "help" {
 			continue
 		}
@@ -212,11 +224,11 @@ func ParseEx[Args any](out *Args, args []string, opts ParseOptions) {
 		if f.Positional {
 			// For positional args, make sure we have enough and then parse the next.
 			if len(posArgs) <= nextPosArg {
-				opts.OnError(fmt.Errorf("ran out of positional args for flag \"%s\"", f.Name))
+				opts.OnError(cmd, fmt.Errorf("ran out of positional args for flag \"%s\"", f.Name))
 				return
 			}
 			if err := parseValue(rf, posArgs[nextPosArg]); err != nil {
-				opts.OnError(err)
+				opts.OnError(cmd, err)
 				return
 			}
 			nextPosArg += 1
@@ -227,7 +239,7 @@ func ParseEx[Args any](out *Args, args []string, opts ParseOptions) {
 				_assert(f.NeedsValue() == v.HasValue)
 				if f.NeedsValue() {
 					if err := parseValue(rf, v.Value); err != nil {
-						opts.OnError(err)
+						opts.OnError(cmd, err)
 						return
 					}
 				} else {
@@ -235,11 +247,11 @@ func ParseEx[Args any](out *Args, args []string, opts ParseOptions) {
 				}
 			} else {
 				if f.Required {
-					opts.OnError(fmt.Errorf("required flag --%s was not provided", f.Name))
+					opts.OnError(cmd, fmt.Errorf("required flag --%s was not provided", f.Name))
 					return
 				} else if f.Default != "" {
 					if err := parseValue(rf, f.Default); err != nil {
-						opts.OnError(err)
+						opts.OnError(cmd, err)
 						return
 					}
 				}
@@ -248,18 +260,17 @@ func ParseEx[Args any](out *Args, args []string, opts ParseOptions) {
 	}
 }
 
-func PrintUsage[Args any](long bool) {
-	PrintUsageEx[Args](long, os.Stderr, filepath.Base(os.Args[0]))
+func (cmd *Command) PrintUsage(long bool) {
+	cmd.PrintUsageEx(long, os.Stderr, filepath.Base(os.Args[0]))
 }
 
-func PrintUsageEx[Args any](long bool, w io.Writer, programName string) {
-	cmd := getCommand(reflect.TypeFor[Args](), "", nil)
+func (cmd *Command) PrintUsageEx(long bool, w io.Writer, programName string) {
 	out := wrapwriter.NewWriter(w, maxLineLength)
 	var hasPositional, hasSubcommands bool
 
 	// Get maximum flag desc width for later formatting.
 	maxDescWidth := 0
-	for _, f := range cmd.Flags {
+	for _, f := range cmd.flags {
 		maxDescWidth = max(maxDescWidth, len(f.Desc))
 		if f.Positional {
 			hasPositional = true
@@ -272,12 +283,12 @@ func PrintUsageEx[Args any](long bool, w io.Writer, programName string) {
 	// Emit usage
 	const usageIndent = len("usage: ")
 	out.Writef(usageIndent, "usage: %s", programName)
-	for _, f := range cmd.Flags {
+	for _, f := range cmd.flags {
 		if !f.Positional && !f.Command {
 			out.Writef(usageIndent, " %s", flagUsage(f))
 		}
 	}
-	for _, f := range cmd.Flags {
+	for _, f := range cmd.flags {
 		if f.Positional {
 			out.Writef(usageIndent, " %s", flagUsage(f))
 		}
@@ -295,7 +306,7 @@ func PrintUsageEx[Args any](long bool, w io.Writer, programName string) {
 	if hasSubcommands {
 		out.Write(0, "\n")
 		out.Write(descIndent, "commands:\n")
-		for _, f := range cmd.Flags {
+		for _, f := range cmd.flags {
 			if f.Command {
 				printFlagHelp(out, f, maxDescWidth)
 			}
@@ -304,7 +315,7 @@ func PrintUsageEx[Args any](long bool, w io.Writer, programName string) {
 	if hasPositional {
 		out.Write(0, "\n")
 		out.Write(descIndent, "positional arguments:\n")
-		for _, f := range cmd.Flags {
+		for _, f := range cmd.flags {
 			if f.Positional {
 				printFlagHelp(out, f, maxDescWidth)
 			}
@@ -312,7 +323,7 @@ func PrintUsageEx[Args any](long bool, w io.Writer, programName string) {
 	}
 	out.Writef(0, "\n")
 	out.Writef(descIndent, "options:\n")
-	for _, f := range cmd.Flags {
+	for _, f := range cmd.flags {
 		if !f.Positional && !f.Command {
 			printFlagHelp(out, f, maxDescWidth)
 		}
@@ -320,12 +331,13 @@ func PrintUsageEx[Args any](long bool, w io.Writer, programName string) {
 	out.Writef(0, "\n")
 }
 
-type parsedCommand struct {
+type Command struct {
 	Name        string // if empty, argv[0]
 	Description string // from a [Help] field
-	Flags       []flag
+	ArgsType    reflect.Type
+	Parent      *Command
 
-	Parent *parsedCommand
+	flags []flag
 }
 
 type flag struct {
@@ -347,7 +359,7 @@ func (f *flag) NeedsValue() bool {
 }
 
 func (f *flag) IsCommandDiscriminator() bool {
-	return f.Type == reflect.TypeFor[Command]()
+	return f.Type == reflect.TypeFor[Subcommand]()
 }
 
 // Gets e.g. "[--foo FOO]".
@@ -422,9 +434,15 @@ func printFlagHelp(out *wrapwriter.Writer, f flag, maxDescWidth int) {
 	out.Write(descIndent, "\n")
 }
 
-var reFlagName = regexp.MustCompile(`^[a-z]+(-[a-z]+)*$`)
+func NewCommandFor[Args any]() *Command {
+	return getCommand(reflect.TypeFor[Args](), "", nil)
+}
 
-func getCommand(rt reflect.Type, name string, parent *parsedCommand) *parsedCommand {
+func NewCommand(argsType reflect.Type) *Command {
+	return getCommand(argsType, "", nil)
+}
+
+func getCommand(rt reflect.Type, name string, parent *Command) *Command {
 	if rt.Kind() != reflect.Struct {
 		panic("args must be a struct")
 	}
@@ -433,13 +451,14 @@ func getCommand(rt reflect.Type, name string, parent *parsedCommand) *parsedComm
 		return cached
 	}
 
-	cmd := &parsedCommand{
-		Name:   name,
-		Parent: parent,
+	cmd := &Command{
+		Name:     name,
+		ArgsType: rt,
+		Parent:   parent,
 	}
 	var shortFlags [26]bool
 
-	cmd.Flags = append(cmd.Flags, flag{
+	cmd.flags = append(cmd.flags, flag{
 		Name: "help",
 		Help: "Print this help and exit.",
 		Type: reflect.TypeFor[bool](),
@@ -484,20 +503,20 @@ func getCommand(rt reflect.Type, name string, parent *parsedCommand) *parsedComm
 
 			Default: deflt,
 		}
-		if field.Type == reflect.TypeFor[Command]() {
-			if len(cmd.Flags) > 1 {
-				panic(fmt.Errorf("flag of type Command must come before all other flags"))
+		if field.Type == reflect.TypeFor[Subcommand]() {
+			if len(cmd.flags) > 1 {
+				panic(fmt.Errorf("flag of type Subcommand must come before all other flags"))
 			}
 			if deflt != "" {
-				panic(fmt.Errorf("flag of type Command cannot have a default value"))
+				panic(fmt.Errorf("flag of type Subcommand cannot have a default value"))
 			}
 			if len(opts) > 0 {
-				panic(fmt.Errorf("flag of type Command cannot have extra options"))
+				panic(fmt.Errorf("flag of type Subcommand cannot have extra options"))
 			}
 			if help == "" {
 				help = "Which sub-command to run."
 			}
-			cmd.Flags = append(cmd.Flags, flag{
+			cmd.flags = append(cmd.flags, flag{
 				Name:       name,
 				Help:       help,
 				Type:       field.Type,
@@ -544,13 +563,13 @@ func getCommand(rt reflect.Type, name string, parent *parsedCommand) *parsedComm
 			if f.Positional && f.AllowShort {
 				panic(fmt.Errorf("for arg %s: `short` is not compatible with `positional`", f.Name))
 			}
-			cmd.Flags = append(cmd.Flags, f)
+			cmd.flags = append(cmd.flags, f)
 		}
 	}
 
 	// Update flag descriptions.
-	for i := range cmd.Flags {
-		cmd.Flags[i].Desc = flagDesc(cmd.Flags[i])
+	for i := range cmd.flags {
+		cmd.flags[i].Desc = flagDesc(cmd.flags[i])
 	}
 
 	// TODO(ben): Validate required-ness of positional args (presumably only one can be optional
